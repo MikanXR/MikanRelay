@@ -1,0 +1,56 @@
+# Operations
+
+## Deployment
+
+The service is the Worker `mikan-relay` with the Durable Object class `Lobby`, configured in `wrangler.jsonc`.
+
+- `wss://relay.mikanxr.org`: the address a shipped client uses. The zone redirects plain HTTP, so it answers `wss://` alone.
+- The Worker's `workers.dev` address: answers plain `ws://` as well, for a client that has no TLS yet.
+
+`npm run deploy` deploys from a checkout signed in with `wrangler login`.
+
+## Limits
+
+The protocol's limits are listed in [protocol.md](protocol.md) and are constants in `src/protocol.ts`. The two per-address rates are the `ratelimits` entries of `wrangler.jsonc`. Cloudflare counts those per location, so they bound an address loosely and are not exact.
+
+There is no client key. A key shipped in a client is not a secret, so it would keep no one out.
+
+## Cost
+
+Durable Objects bill requests and duration. An incoming WebSocket message counts as one twentieth of a request, and an outgoing one is free.
+
+A lobby whose members each exchange a frame with the owner 60 times a second costs about:
+
+| Members | Messages in an hour | Cost of an hour |
+| --- | --- | --- |
+| 2 | 432,000 | $0.009 |
+| 6 | 2,160,000 | $0.022 |
+
+This is computed from Cloudflare's published rates ($0.15 a million requests, $12.50 a million GB-seconds at 128 MB), not read from a bill. The Workers Paid plan's monthly allowance covers about 9 hours of a 6 member lobby before the rates apply. The free plan's 100,000 requests a day cover less than one such hour.
+
+A lobby whose members are connected but silent hibernates and bills nothing.
+
+## Measured latency
+
+Measured with `tools/load.mjs` from one machine entering Cloudflare at Seattle, against the spike this service grew from. Times are one way, from a member's send to another member's receive.
+
+| Run | p50 | p99 |
+| --- | --- | --- |
+| 2 members, 500 bytes | 45 ms | 57 ms |
+| 6 members, 500 bytes, 10 minutes | 45 ms | 65 ms |
+| 6 members, 1500 bytes | 53 ms | 73 ms |
+| 6 members during a 64 MB transfer paced at 2 MB/s | 45 ms | 69 ms |
+| 6 members during a 64 MB transfer unpaced | 45 ms | 483 ms |
+
+- A lobby's object runs in one Cloudflare location, chosen by region and not by city. The test's objects ran in San Jose and Los Angeles, so each frame made that detour. A ping to the Seattle edge was 13 ms.
+
+- A large reliable transfer shares the connection with everything else. A client paces it, since an unpaced one stalls the other frames for up to a second.
+
+- Members in different regions and a lossy link were not measured.
+
+## What is not built
+
+- A spend cap, which is a setting of the Cloudflare account
+- Removing a member from a lobby
+- A grace period for an owner whose connection drops
+- A listing of public lobbies

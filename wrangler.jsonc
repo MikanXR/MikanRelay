@@ -1,0 +1,19 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "mikan-relay",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-11-01",
+	// The workers.dev address answers plain ws://, which a client without TLS
+	// uses. The custom domain answers wss:// alone.
+	"workers_dev": true,
+	"routes": [{ "pattern": "relay.mikanxr.org", "custom_domain": true }],
+	"observability": { "enabled": true },
+	"durable_objects": {
+		"bindings": [{ "name": "LOBBY", "class_name": "Lobby" }]
+	},
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Lobby"] }],
+	"ratelimits": [
+		{ "name": "CREATE_LIMIT", "namespace_id": "4701", "simple": { "limit": 10, "period": 60 } },
+		{ "name": "JOIN_LIMIT", "namespace_id": "4702", "simple": { "limit": 30, "period": 60 } }
+	]
+}

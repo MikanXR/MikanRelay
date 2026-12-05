@@ -1,0 +1,127 @@
+// A member as the tests drive it: a WebSocket to the Worker, the frames it
+// has received, and the sends the protocol names.
+
+import { env, exports } from "cloudflare:workers";
+
+import { encodeCode } from "../src/code";
+import {
+	FrameType,
+	PROTOCOL_VERSION,
+	decodeRelayFrame,
+	encodeDataWrite,
+	encodeHello,
+	encodePeer,
+	type RelayFrame,
+	type Welcome,
+} from "../src/protocol";
+
+export function request(path: string, upgrade = true): Promise<Response> {
+	return exports.default.fetch(
+		new Request(`https://relay.test${path}`, upgrade ? { headers: { Upgrade: "websocket" } } : {}),
+	);
+}
+
+export async function idOf(secret: Uint8Array): Promise<bigint> {
+	return new DataView(await crypto.subtle.digest("SHA-256", secret)).getBigUint64(0, true);
+}
+
+export class Member {
+	readonly secret = crypto.getRandomValues(new Uint8Array(32));
+	readonly frames: RelayFrame[] = [];
+	closed = false;
+	id = 0n;
+
+	private waiting: (() => void)[] = [];
+
+	constructor(readonly socket: WebSocket) {
+		socket.binaryType = "arraybuffer";
+		socket.accept();
+		socket.addEventListener("message", (event) => {
+			this.frames.push(decodeRelayFrame(new Uint8Array(event.data as ArrayBuffer)));
+			this.wake();
+		});
+		socket.addEventListener("close", () => {
+			this.closed = true;
+			this.wake();
+		});
+	}
+
+	private wake(): void {
+		for (const resolve of this.waiting.splice(0)) {
+			resolve();
+		}
+	}
+
+	// The next frame of the type, taken off the list, waiting for it to arrive.
+	async next<T extends RelayFrame["type"]>(type: T): Promise<Extract<RelayFrame, { type: T }>> {
+		for (;;) {
+			const index = this.frames.findIndex((frame) => frame.type === type);
+
+			if (index >= 0) {
+				return this.frames.splice(index, 1)[0] as Extract<RelayFrame, { type: T }>;
+			}
+
+			if (this.closed) {
+				throw new Error(`closed while waiting for frame type ${type}`);
+			}
+
+			await new Promise<void>((resolve) => this.waiting.push(resolve));
+		}
+	}
+
+	async untilClosed(): Promise<void> {
+		while (!this.closed) {
+			await new Promise<void>((resolve) => this.waiting.push(resolve));
+		}
+	}
+
+	async hello(name: string, memberCap = 0, version = PROTOCOL_VERSION): Promise<Welcome> {
+		this.id = await idOf(this.secret);
+		this.socket.send(encodeHello({ version, secret: this.secret, memberCap, name }));
+
+		return this.next(FrameType.Welcome);
+	}
+
+	setLobbyData(key: string, value: string): void {
+		this.socket.send(encodeDataWrite(FrameType.SetLobbyData, key, value));
+	}
+
+	setMemberData(key: string, value: string): void {
+		this.socket.send(encodeDataWrite(FrameType.SetMemberData, key, value));
+	}
+
+	sendPeer(type: FrameType.Reliable | FrameType.Unreliable, to: bigint, payload: number[]): void {
+		this.socket.send(encodePeer(type, to, Uint8Array.from(payload)));
+	}
+}
+
+export async function connect(path: string): Promise<Member> {
+	const response = await request(path);
+
+	if (response.status !== 101 || !response.webSocket) {
+		throw new Error(`the upgrade answered ${response.status}`);
+	}
+
+	return new Member(response.webSocket);
+}
+
+// A lobby with its owner in it.
+export async function createLobby(memberCap = 6) {
+	const owner = await connect("/lobby/new");
+	const welcome = await owner.hello("owner", memberCap);
+	const code = encodeCode(welcome.lobby);
+
+	return { owner, welcome, code, stub: env.LOBBY.getByName(code) };
+}
+
+export async function join(code: string, name: string) {
+	const member = await connect(`/lobby/${code}`);
+	const welcome = await member.hello(name);
+
+	return { member, welcome };
+}
+
+// A turn of the event loop, for a frame that must not arrive.
+export function settle(): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, 50));
+}

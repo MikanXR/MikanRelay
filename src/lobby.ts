@@ -1,0 +1,512 @@
+// One lobby: its members' WebSockets, its owner, and its data. The object
+// forwards a member's peer frames to the member they name and tells every
+// member what changes. It lives while its owner's connection does.
+//
+// The object can leave memory between events while its sockets stay open, so
+// everything it needs to carry on is in storage or a socket's attachment, and
+// the constructor rebuilds the rest.
+
+import { DurableObject } from "cloudflare:workers";
+
+import { decodeCode } from "./code";
+import {
+	CloseReason,
+	ErrorCode,
+	FrameType,
+	HELLO_TIMEOUT_MS,
+	MAX_CONTROL_FRAMES_PER_SECOND,
+	MAX_FRAME_BYTES,
+	MAX_KEYS,
+	MAX_MEMBERS,
+	MIN_MEMBERS,
+	MalformedFrame,
+	PEER_HEADER_BYTES,
+	PROTOCOL_VERSION,
+	SHED_BUFFERED_BYTES,
+	decodeDataWrite,
+	decodeHello,
+	encodeClosed,
+	encodeError,
+	encodeLobbyData,
+	encodeMemberData,
+	encodeMemberJoined,
+	encodeMemberLeft,
+	encodeWelcome,
+	type MemberRecord,
+} from "./protocol";
+
+// What storage holds of the lobby itself. It is absent until a create, and
+// `owner` is absent until the creator's hello.
+interface Meta {
+	code: string;
+	owner?: string;
+	memberCap: number;
+	dataCenter: string;
+}
+
+// What a socket carries across hibernation. `id` is absent until its hello.
+interface Attachment {
+	accepted: number;
+	creator: boolean;
+	id?: string;
+	name?: string;
+}
+
+interface ControlBudget {
+	second: number;
+	count: number;
+}
+
+const META_KEY = "meta";
+const DATA_PREFIX = "data:";
+const LOBBY_SCOPE = "lobby";
+const WEBSOCKET_POLICY_VIOLATION = 1008;
+const DATA_CENTER_TIMEOUT_MS = 1000;
+
+function dataKey(scope: string, key: string): string {
+	return `${DATA_PREFIX}${scope}:${key}`;
+}
+
+export class Lobby extends DurableObject<Env> {
+	private meta: Meta | undefined;
+	private members = new Map<bigint, WebSocket>();
+	private lobbyData = new Map<string, string>();
+	private memberData = new Map<bigint, Map<string, string>>();
+	private budgets = new WeakMap<WebSocket, ControlBudget>();
+
+	// Counted for the tests, which read them through the instance.
+	dropped = 0;
+	shed = 0;
+
+	constructor(ctx: DurableObjectState, env: Env) {
+		super(ctx, env);
+
+		ctx.blockConcurrencyWhile(async () => {
+			const stored = await ctx.storage.list<unknown>();
+
+			for (const [key, value] of stored) {
+				if (key === META_KEY) {
+					this.meta = value as Meta;
+				} else if (key.startsWith(DATA_PREFIX)) {
+					const rest = key.slice(DATA_PREFIX.length);
+					const split = rest.indexOf(":");
+					const scope = rest.slice(0, split);
+					const name = rest.slice(split + 1);
+
+					if (scope === LOBBY_SCOPE) {
+						this.lobbyData.set(name, value as string);
+					} else {
+						this.dataOf(BigInt(scope)).set(name, value as string);
+					}
+				}
+			}
+
+			for (const socket of ctx.getWebSockets()) {
+				const attachment = socket.deserializeAttachment() as Attachment;
+
+				if (attachment.id) {
+					this.members.set(BigInt(attachment.id), socket);
+				}
+			}
+		});
+	}
+
+	// The Worker reaches the object at /create/<code> or /join/<code>, each a
+	// WebSocket upgrade it has already checked.
+	async fetch(request: Request): Promise<Response> {
+		const [, verb, code] = new URL(request.url).pathname.split("/");
+
+		if (verb === "create") {
+			if (this.meta) {
+				return new Response("the code is taken", { status: 409 });
+			}
+
+			this.meta = { code, memberCap: MAX_MEMBERS, dataCenter: "" };
+			this.ctx.storage.put(META_KEY, this.meta);
+
+			return this.accept(true);
+		}
+
+		if (!this.meta?.owner) {
+			return new Response("no such lobby", { status: 404 });
+		}
+
+		if (this.ctx.getWebSockets().length >= this.meta.memberCap) {
+			return new Response("the lobby is full", { status: 409 });
+		}
+
+		return this.accept(false);
+	}
+
+	private async accept(creator: boolean): Promise<Response> {
+		const pair = new WebSocketPair();
+		const attachment: Attachment = { accepted: Date.now(), creator };
+
+		this.ctx.acceptWebSocket(pair[1]);
+		pair[1].serializeAttachment(attachment);
+
+		if ((await this.ctx.storage.getAlarm()) === null) {
+			await this.ctx.storage.setAlarm(attachment.accepted + HELLO_TIMEOUT_MS);
+		}
+
+		return new Response(null, { status: 101, webSocket: pair[0] });
+	}
+
+	async webSocketMessage(socket: WebSocket, message: ArrayBuffer | string): Promise<void> {
+		if (typeof message === "string" || message.byteLength < 1) {
+			await this.refuse(socket, CloseReason.Malformed, "a frame is binary");
+			return;
+		}
+
+		if (message.byteLength > MAX_FRAME_BYTES) {
+			await this.refuse(socket, CloseReason.Malformed, "a frame passes the size limit");
+			return;
+		}
+
+		const attachment = socket.deserializeAttachment() as Attachment;
+		const type = new DataView(message).getUint8(0);
+
+		if (attachment.id && (type === FrameType.Reliable || type === FrameType.Unreliable)) {
+			this.forward(BigInt(attachment.id), type, message);
+			return;
+		}
+
+		try {
+			if (!attachment.id) {
+				if (type !== FrameType.Hello) {
+					throw new MalformedFrame("the first frame is hello");
+				}
+
+				await this.hello(socket, attachment, new Uint8Array(message));
+				return;
+			}
+
+			if (!this.withinBudget(socket)) {
+				await this.refuse(socket, CloseReason.Rate, "too many control frames");
+				return;
+			}
+
+			const member = BigInt(attachment.id);
+
+			if (type === FrameType.SetLobbyData) {
+				this.setLobbyData(socket, member, new Uint8Array(message));
+			} else if (type === FrameType.SetMemberData) {
+				this.setMemberData(socket, member, new Uint8Array(message));
+			} else {
+				throw new MalformedFrame(`unknown frame type ${type}`);
+			}
+		} catch (error) {
+			if (!(error instanceof MalformedFrame)) {
+				throw error;
+			}
+
+			await this.refuse(socket, CloseReason.Malformed, error.message);
+		}
+	}
+
+	// The peer frame's path, which every tick of every member takes: no
+	// decode, the member id rewritten in place.
+	private forward(sender: bigint, type: number, message: ArrayBuffer): void {
+		if (message.byteLength < PEER_HEADER_BYTES) {
+			this.dropped++;
+			return;
+		}
+
+		const view = new DataView(message);
+		const target = this.members.get(view.getBigUint64(1, true));
+
+		if (!target) {
+			this.dropped++;
+			return;
+		}
+
+		if (type === FrameType.Unreliable && this.buffered(target) > SHED_BUFFERED_BYTES) {
+			this.shed++;
+			return;
+		}
+
+		view.setBigUint64(1, sender, true);
+		this.send(target, message);
+	}
+
+	// How much the socket holds unsent, as the runtime reports it.
+	protected buffered(socket: WebSocket): number {
+		return (socket as unknown as { bufferedAmount?: number }).bufferedAmount ?? 0;
+	}
+
+	private async hello(socket: WebSocket, attachment: Attachment, frame: Uint8Array): Promise<void> {
+		const hello = decodeHello(frame);
+		const meta = this.meta;
+
+		if (!meta) {
+			await this.refuse(socket, CloseReason.OwnerLeft, "the lobby is gone");
+			return;
+		}
+
+		if (hello.version !== PROTOCOL_VERSION) {
+			await this.refuse(socket, CloseReason.BadVersion, `the relay speaks version ${PROTOCOL_VERSION}`);
+			return;
+		}
+
+		const digest = await crypto.subtle.digest("SHA-256", hello.secret);
+		const id = new DataView(digest).getBigUint64(0, true);
+
+		if (this.members.has(id)) {
+			await this.refuse(socket, CloseReason.AlreadyPresent, "the lobby already holds this id");
+			return;
+		}
+
+		if (attachment.creator) {
+			meta.owner = id.toString();
+			meta.memberCap = Math.min(MAX_MEMBERS, Math.max(MIN_MEMBERS, hello.memberCap));
+			meta.dataCenter = await this.readDataCenter();
+			this.ctx.storage.put(META_KEY, meta);
+		} else if (this.members.size >= meta.memberCap) {
+			await this.refuse(socket, CloseReason.Full, "the lobby is full");
+			return;
+		}
+
+		attachment.id = id.toString();
+		attachment.name = hello.name;
+		socket.serializeAttachment(attachment);
+
+		this.broadcast(encodeMemberJoined(id, hello.name));
+		this.members.set(id, socket);
+
+		const members: MemberRecord[] = [];
+
+		for (const [memberId, memberSocket] of this.members) {
+			members.push({
+				id: memberId,
+				name: (memberSocket.deserializeAttachment() as Attachment).name ?? "",
+				data: this.memberData.get(memberId) ?? new Map(),
+			});
+		}
+
+		this.send(
+			socket,
+			encodeWelcome({
+				version: PROTOCOL_VERSION,
+				self: id,
+				lobby: decodeCode(meta.code),
+				owner: BigInt(meta.owner!),
+				memberCap: meta.memberCap,
+				dataCenter: meta.dataCenter,
+				members,
+				data: this.lobbyData,
+			}),
+		);
+	}
+
+	// The Cloudflare location this object runs in, empty where it cannot be
+	// read. Asked once, at the owner's hello.
+	private async readDataCenter(): Promise<string> {
+		try {
+			const response = await fetch("https://www.cloudflare.com/cdn-cgi/trace", {
+				signal: AbortSignal.timeout(DATA_CENTER_TIMEOUT_MS),
+			});
+
+			return /^colo=(\w{1,8})$/m.exec(await response.text())?.[1] ?? "";
+		} catch {
+			return "";
+		}
+	}
+
+	private setLobbyData(socket: WebSocket, member: bigint, frame: Uint8Array): void {
+		const write = decodeDataWrite(frame);
+
+		if (member.toString() !== this.meta?.owner) {
+			this.send(socket, encodeError(ErrorCode.NotOwner, "the owner writes the lobby's data"));
+			return;
+		}
+
+		if (!this.write(socket, LOBBY_SCOPE, this.lobbyData, write.key, write.value)) {
+			return;
+		}
+
+		this.broadcast(encodeLobbyData(write.key, write.value));
+	}
+
+	private setMemberData(socket: WebSocket, member: bigint, frame: Uint8Array): void {
+		const write = decodeDataWrite(frame);
+
+		if (!this.write(socket, member.toString(), this.dataOf(member), write.key, write.value)) {
+			return;
+		}
+
+		this.broadcast(encodeMemberData(member, write.key, write.value));
+	}
+
+	// Storage first, then the copy in memory. An empty value removes the key.
+	private write(
+		socket: WebSocket,
+		scope: string,
+		data: Map<string, string>,
+		key: string,
+		value: string,
+	): boolean {
+		if (value.length === 0) {
+			this.ctx.storage.delete(dataKey(scope, key));
+			data.delete(key);
+
+			return true;
+		}
+
+		if (!data.has(key) && data.size >= MAX_KEYS) {
+			this.send(socket, encodeError(ErrorCode.TooManyKeys, `at most ${MAX_KEYS} keys`));
+
+			return false;
+		}
+
+		this.ctx.storage.put(dataKey(scope, key), value);
+		data.set(key, value);
+
+		return true;
+	}
+
+	private dataOf(member: bigint): Map<string, string> {
+		let data = this.memberData.get(member);
+
+		if (!data) {
+			data = new Map();
+			this.memberData.set(member, data);
+		}
+
+		return data;
+	}
+
+	private withinBudget(socket: WebSocket): boolean {
+		const second = Math.floor(Date.now() / 1000);
+		let budget = this.budgets.get(socket);
+
+		if (!budget || budget.second !== second) {
+			budget = { second, count: 0 };
+			this.budgets.set(socket, budget);
+		}
+
+		return ++budget.count <= MAX_CONTROL_FRAMES_PER_SECOND;
+	}
+
+	async webSocketClose(socket: WebSocket, code: number): Promise<void> {
+		try {
+			socket.close(code === 1005 || code === 1006 ? 1000 : code);
+		} catch {
+			// Already closed.
+		}
+
+		await this.departed(socket);
+	}
+
+	async webSocketError(socket: WebSocket): Promise<void> {
+		await this.departed(socket);
+	}
+
+	// A socket is gone: the owner's takes the lobby with it, a member's is
+	// told to the rest, and one that never said hello leaves nothing.
+	private async departed(socket: WebSocket): Promise<void> {
+		const attachment = socket.deserializeAttachment() as Attachment | null;
+
+		if (!attachment || !this.meta) {
+			return;
+		}
+
+		if (!attachment.id) {
+			if (attachment.creator) {
+				await this.closeLobby(CloseReason.OwnerLeft, "the lobby was never opened");
+			}
+
+			return;
+		}
+
+		const id = BigInt(attachment.id);
+
+		if (this.members.get(id) !== socket) {
+			return;
+		}
+
+		if (attachment.id === this.meta.owner) {
+			await this.closeLobby(CloseReason.OwnerLeft, "the owner left");
+
+			return;
+		}
+
+		this.members.delete(id);
+
+		for (const key of this.memberData.get(id)?.keys() ?? []) {
+			this.ctx.storage.delete(dataKey(attachment.id, key));
+		}
+
+		this.memberData.delete(id);
+		this.broadcast(encodeMemberLeft(id));
+	}
+
+	private async closeLobby(reason: CloseReason, text: string): Promise<void> {
+		// Cleared first, so the sockets closed below settle nothing more.
+		this.meta = undefined;
+		this.members.clear();
+
+		for (const socket of this.ctx.getWebSockets()) {
+			await this.refuse(socket, reason, text);
+		}
+
+		this.lobbyData.clear();
+		this.memberData.clear();
+
+		await this.ctx.storage.deleteAlarm();
+		await this.ctx.storage.deleteAll();
+	}
+
+	// Closes the sockets whose hello is overdue, and comes back for the next.
+	async alarm(): Promise<void> {
+		const now = Date.now();
+		let next = Infinity;
+
+		for (const socket of this.ctx.getWebSockets()) {
+			const attachment = socket.deserializeAttachment() as Attachment;
+
+			if (attachment.id) {
+				continue;
+			}
+
+			const deadline = attachment.accepted + HELLO_TIMEOUT_MS;
+
+			if (deadline <= now) {
+				await this.refuse(socket, CloseReason.NoHello, "no hello arrived in time");
+			} else {
+				next = Math.min(next, deadline);
+			}
+		}
+
+		if (this.meta && next !== Infinity) {
+			await this.ctx.storage.setAlarm(next);
+		}
+	}
+
+	private broadcast(frame: Uint8Array): void {
+		for (const socket of this.members.values()) {
+			this.send(socket, frame);
+		}
+	}
+
+	private send(socket: WebSocket, frame: ArrayBuffer | Uint8Array): void {
+		try {
+			socket.send(frame);
+		} catch {
+			// The socket is closing, and its close event does the rest.
+		}
+	}
+
+	// Tells the socket why, closes it, and settles what its leaving means
+	// here, since the relay's own close raises no close event to do it.
+	private async refuse(socket: WebSocket, reason: CloseReason, text: string): Promise<void> {
+		this.send(socket, encodeClosed(reason, text));
+
+		try {
+			socket.close(WEBSOCKET_POLICY_VIOLATION, text);
+		} catch {
+			// Already closed.
+		}
+
+		await this.departed(socket);
+	}
+}
