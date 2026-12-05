@@ -42,6 +42,8 @@ Measured with `tools/load.mjs` from one machine entering Cloudflare at Seattle, 
 | 6 members during a 64 MB transfer paced at 2 MB/s | 45 ms | 69 ms |
 | 6 members during a 64 MB transfer unpaced | 45 ms | 483 ms |
 
+- The deployed service, measured the same way over `wss://relay.mikanxr.org` at 6 members, read a p50 of 44 to 54 ms and a p99 of 60 to 98 ms across five runs, with nothing lost.
+
 - A lobby's object runs in one Cloudflare location, chosen by region and not by city. The test's objects ran in San Jose and Los Angeles, so each frame made that detour. A ping to the Seattle edge was 13 ms.
 
 - A large reliable transfer shares the connection with everything else. A client paces it, since an unpaced one stalls the other frames for up to a second.

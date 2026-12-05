@@ -141,8 +141,12 @@ function connect(path, name) {
 			}
 
 			if (type === CLOSED) {
-				counters.closedFrames++;
-				console.log(`${name}: closed, reason ${data.readUInt8(1)}`);
+				// The owner closing at the end closes the guests still leaving.
+				if (phase !== "done") {
+					counters.closedFrames++;
+					console.log(`${name}: closed, reason ${data.readUInt8(1)}`);
+				}
+
 				return;
 			}
 
