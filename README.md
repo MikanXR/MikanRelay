@@ -8,6 +8,7 @@ It is a Cloudflare Worker with one Durable Object per lobby. The object holds th
 
 - [docs/protocol.md](docs/protocol.md): the wire contract a client is written against
 - [docs/operations.md](docs/operations.md): deployment, limits, cost, and the measured latency
+- [docs/plan.md](docs/plan.md): what is planned and not yet built
 
 ## Layout
 

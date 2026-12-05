@@ -72,7 +72,4 @@ Measured with `tools/load.mjs` from one machine entering Cloudflare at Seattle, 
 
 ## What is not built
 
-- A spend cap, which is a setting of the Cloudflare account
-- Removing a member from a lobby
-- A grace period for an owner whose connection drops
-- A listing of public lobbies
+A spend cap is a setting of the Cloudflare account. Everything else planned and not built is in [plan.md](plan.md).

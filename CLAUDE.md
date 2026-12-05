@@ -6,6 +6,7 @@ Guidance for Claude Code in this repository. MikanRelay is the relay service for
 
 - **[docs/protocol.md](docs/protocol.md)**: the wire contract. Clients in other repos are written against it, so it is the load-bearing document here.
 - **[docs/operations.md](docs/operations.md)**: deployment, limits, cost, and the measured numbers. Keep it current when a limit or the deployment changes.
+- **[docs/plan.md](docs/plan.md)**: the living plan (Now / Next / Later / Open questions). Remove an item when it is done, and remove a question when it is answered.
 
 ## Rules
 
