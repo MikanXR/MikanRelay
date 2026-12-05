@@ -7,7 +7,27 @@ The service is the Worker `mikan-relay` with the Durable Object class `Lobby`, c
 - `wss://relay.mikanxr.org`: the address a shipped client uses. The zone redirects plain HTTP, so it answers `wss://` alone.
 - The Worker's `workers.dev` address: answers plain `ws://` as well, for a client that has no TLS yet.
 
-`npm run deploy` deploys from a checkout signed in with `wrangler login`.
+The Deploy workflow deploys the branch it is run on. It is run by hand from the repository's Actions tab, and it runs the typecheck and the tests first and reads `/health` after. It needs two repository secrets:
+
+- `CLOUDFLARE_API_TOKEN`: a token made from Cloudflare's "Edit Cloudflare Workers" template, which covers the Worker and its custom domain
+- `CLOUDFLARE_ACCOUNT_ID`: the account the Worker belongs to
+
+`npm run deploy` does the same from a checkout signed in with `wrangler login`.
+
+## Plan
+
+The service runs on the Workers Free plan. The free plan has no charges, so it needs no spending limit: an account past a daily allowance has further operations of that kind fail until 00:00 UTC.
+
+The allowance that matters is 100,000 Durable Object requests a day, which is 2,000,000 incoming WebSocket messages, shared by every lobby:
+
+| Lobbies exchanging a frame with the owner 60 times a second | Time a day |
+| --- | --- |
+| 2 members | 4.6 hours |
+| 6 members | 55 minutes |
+
+So the free plan serves development and a small test group, and not a public release. Halving the rate members send at doubles the time.
+
+On the Workers Paid plan a spending limit applies. Cloudflare sets one per account for Durable Objects, counting charges past the plan's included usage. At the rates under Cost, $10 a month past the plan's fee is about 450 hours of a 6 member lobby, which is a reasonable first limit, with an alert at half of it. The limit is not exact: messages on connections already open keep flowing after it takes effect.
 
 ## Limits
 
