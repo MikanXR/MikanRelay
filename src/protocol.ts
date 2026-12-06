@@ -1,7 +1,11 @@
 // The wire protocol's constants and its frame codec. docs/protocol.md is the
 // contract, and every value here is one it states.
 
-export const PROTOCOL_VERSION = 1;
+// The newest version the relay speaks, the oldest it still accepts, and the
+// first that knows the TURN frames.
+export const PROTOCOL_VERSION = 2;
+export const MIN_PROTOCOL_VERSION = 1;
+export const TURN_PROTOCOL_VERSION = 2;
 
 export const SECRET_BYTES = 32;
 export const MIN_MEMBERS = 2;
@@ -14,6 +18,19 @@ export const MAX_FRAME_BYTES = 1024 * 1024;
 export const MAX_CONTROL_FRAMES_PER_SECOND = 20;
 export const HELLO_TIMEOUT_MS = 10_000;
 
+// How long a minted TURN credential lasts, and how long a member waits
+// between two mints. A request inside the wait is answered with the last list.
+export const TURN_CREDENTIAL_TTL_SECONDS = 60 * 60;
+export const TURN_MINT_INTERVAL_MS = 10 * 60 * 1000;
+// How long a member is answered `turn_unavailable` after a mint for it failed,
+// without another call to Cloudflare.
+export const TURN_MINT_FAILURE_BACKOFF_MS = 30 * 1000;
+
+// What the width of a count or a length field holds.
+export const MAX_TURN_SERVERS = 255;
+export const MAX_STR8_BYTES = 255;
+export const MAX_STR16_BYTES = 65_535;
+
 // An unreliable frame is dropped for a member whose socket holds more than
 // this unsent.
 export const SHED_BUFFERED_BYTES = 256 * 1024;
@@ -25,6 +42,7 @@ export enum FrameType {
 	Hello = 0x01,
 	SetLobbyData = 0x02,
 	SetMemberData = 0x03,
+	TurnRequest = 0x04,
 	Reliable = 0x10,
 	Unreliable = 0x11,
 	Welcome = 0x81,
@@ -32,6 +50,7 @@ export enum FrameType {
 	MemberLeft = 0x83,
 	LobbyData = 0x84,
 	MemberData = 0x85,
+	TurnServers = 0x86,
 	Closed = 0x8e,
 	Error = 0x8f,
 }
@@ -49,6 +68,24 @@ export enum CloseReason {
 export enum ErrorCode {
 	NotOwner = 1,
 	TooManyKeys = 2,
+	TurnUnavailable = 3,
+}
+
+export enum TurnServerKind {
+	Stun = 0,
+	TurnUdp = 1,
+	TurnTcp = 2,
+	TurnTls = 3,
+}
+
+// One address a member can try. The username and the credential are empty
+// for STUN. `kind` is a number, since a client meets kinds it does not know.
+export interface TurnServer {
+	kind: number;
+	host: string;
+	port: number;
+	username: string;
+	credential: string;
 }
 
 export interface Hello {
@@ -267,6 +304,13 @@ export function decodeDataWrite(frame: Uint8Array): DataWrite {
 	return write;
 }
 
+export function decodeTurnRequest(frame: Uint8Array): void {
+	const reader = new Reader(frame);
+
+	reader.u8();
+	reader.end();
+}
+
 export function encodeHello(hello: Hello): Uint8Array {
 	return new Writer()
 		.u8(FrameType.Hello)
@@ -291,6 +335,10 @@ export function encodePeer(
 	payload: Uint8Array,
 ): Uint8Array {
 	return new Writer().u8(type).u64(member).raw(payload).finish();
+}
+
+export function encodeTurnRequest(): Uint8Array {
+	return new Writer().u8(FrameType.TurnRequest).finish();
 }
 
 // What the relay sends.
@@ -329,6 +377,21 @@ export function encodeMemberData(member: bigint, key: string, value: string): Ui
 	return new Writer().u8(FrameType.MemberData).u64(member).str8(key).str16(value).finish();
 }
 
+export function encodeTurnServers(servers: TurnServer[]): Uint8Array {
+	const writer = new Writer().u8(FrameType.TurnServers).u8(servers.length);
+
+	for (const server of servers) {
+		writer
+			.u8(server.kind)
+			.str8(server.host)
+			.u16(server.port)
+			.str8(server.username)
+			.str16(server.credential);
+	}
+
+	return writer.finish();
+}
+
 export function encodeClosed(reason: CloseReason, text: string): Uint8Array {
 	return new Writer().u8(FrameType.Closed).u8(reason).str8(text).finish();
 }
@@ -360,6 +423,7 @@ export type RelayFrame =
 	| { type: FrameType.MemberData; member: bigint; key: string; value: string }
 	| { type: FrameType.Reliable; member: bigint; payload: Uint8Array }
 	| { type: FrameType.Unreliable; member: bigint; payload: Uint8Array }
+	| { type: FrameType.TurnServers; servers: TurnServer[] }
 	| { type: FrameType.Closed; reason: number; text: string }
 	| { type: FrameType.Error; code: number; text: string };
 
@@ -433,6 +497,24 @@ export function decodeRelayFrame(frame: Uint8Array): RelayFrame {
 			const member = reader.u64();
 
 			return { type, member, payload: frame.subarray(PEER_HEADER_BYTES) };
+		}
+
+		case FrameType.TurnServers: {
+			const servers: TurnServer[] = [];
+			const count = reader.u8();
+
+			for (let index = 0; index < count; index++) {
+				const kind = reader.u8();
+				const host = reader.str8(MAX_STR8_BYTES);
+				const port = reader.u16();
+				const username = reader.str8(MAX_STR8_BYTES);
+
+				servers.push({ kind, host, port, username, credential: reader.str16(MAX_STR16_BYTES) });
+			}
+
+			reader.end();
+
+			return { type, servers };
 		}
 
 		case FrameType.Closed: {

@@ -19,21 +19,38 @@ import {
 	MAX_KEYS,
 	MAX_MEMBERS,
 	MIN_MEMBERS,
+	MIN_PROTOCOL_VERSION,
 	MalformedFrame,
 	PEER_HEADER_BYTES,
 	PROTOCOL_VERSION,
 	SHED_BUFFERED_BYTES,
+	TURN_MINT_FAILURE_BACKOFF_MS,
+	TURN_MINT_INTERVAL_MS,
+	TURN_PROTOCOL_VERSION,
 	decodeDataWrite,
 	decodeHello,
+	decodeTurnRequest,
 	encodeClosed,
 	encodeError,
 	encodeLobbyData,
 	encodeMemberData,
 	encodeMemberJoined,
 	encodeMemberLeft,
+	encodeTurnServers,
 	encodeWelcome,
 	type MemberRecord,
+	type TurnServer,
 } from "./protocol";
+import { mintTurnServers } from "./turn";
+
+// The TURN key, which is two secrets and no part of the Wrangler
+// configuration. Both are absent on a relay that hands out no TURN servers.
+// An intersection, since the generated `Env` already names them as required
+// in a checkout that holds a `.dev.vars` file.
+export type RelayEnv = Env & {
+	TURN_KEY_ID?: string;
+	TURN_KEY_API_TOKEN?: string;
+};
 
 // What storage holds of the lobby itself. It is absent until a create, and
 // `owner` is absent until the creator's hello.
@@ -44,12 +61,20 @@ interface Meta {
 	dataCenter: string;
 }
 
-// What a socket carries across hibernation. `id` is absent until its hello.
+// What a socket carries across hibernation. `id`, `name`, and `version` are
+// absent until its hello.
 interface Attachment {
 	accepted: number;
 	creator: boolean;
 	id?: string;
 	name?: string;
+	version?: number;
+}
+
+// What storage holds of a member's last TURN mint.
+interface TurnGrant {
+	minted: number;
+	servers: TurnServer[];
 }
 
 interface ControlBudget {
@@ -59,6 +84,7 @@ interface ControlBudget {
 
 const META_KEY = "meta";
 const DATA_PREFIX = "data:";
+const TURN_PREFIX = "turn:";
 const LOBBY_SCOPE = "lobby";
 const WEBSOCKET_POLICY_VIOLATION = 1008;
 const DATA_CENTER_TIMEOUT_MS = 1000;
@@ -67,18 +93,27 @@ function dataKey(scope: string, key: string): string {
 	return `${DATA_PREFIX}${scope}:${key}`;
 }
 
-export class Lobby extends DurableObject<Env> {
+function turnKey(member: bigint): string {
+	return `${TURN_PREFIX}${member}`;
+}
+
+export class Lobby extends DurableObject<RelayEnv> {
 	private meta: Meta | undefined;
 	private members = new Map<bigint, WebSocket>();
 	private lobbyData = new Map<string, string>();
 	private memberData = new Map<bigint, Map<string, string>>();
 	private budgets = new WeakMap<WebSocket, ControlBudget>();
+	private minting = new Map<bigint, Promise<TurnServer[] | undefined>>();
+
+	// When a member's last mint failed. Kept in memory only: a lobby that
+	// hibernates has stopped asking. The tests age it through the instance.
+	failedMints = new Map<bigint, number>();
 
 	// Counted for the tests, which read them through the instance.
 	dropped = 0;
 	shed = 0;
 
-	constructor(ctx: DurableObjectState, env: Env) {
+	constructor(ctx: DurableObjectState, env: RelayEnv) {
 		super(ctx, env);
 
 		ctx.blockConcurrencyWhile(async () => {
@@ -192,6 +227,8 @@ export class Lobby extends DurableObject<Env> {
 				this.setLobbyData(socket, member, new Uint8Array(message));
 			} else if (type === FrameType.SetMemberData) {
 				this.setMemberData(socket, member, new Uint8Array(message));
+			} else if (type === FrameType.TurnRequest && (attachment.version ?? 0) >= TURN_PROTOCOL_VERSION) {
+				await this.turnRequest(socket, member, new Uint8Array(message));
 			} else {
 				throw new MalformedFrame(`unknown frame type ${type}`);
 			}
@@ -243,8 +280,12 @@ export class Lobby extends DurableObject<Env> {
 			return;
 		}
 
-		if (hello.version !== PROTOCOL_VERSION) {
-			await this.refuse(socket, CloseReason.BadVersion, `the relay speaks version ${PROTOCOL_VERSION}`);
+		if (hello.version < MIN_PROTOCOL_VERSION || hello.version > PROTOCOL_VERSION) {
+			await this.refuse(
+				socket,
+				CloseReason.BadVersion,
+				`the relay speaks versions ${MIN_PROTOCOL_VERSION} to ${PROTOCOL_VERSION}`,
+			);
 			return;
 		}
 
@@ -268,6 +309,7 @@ export class Lobby extends DurableObject<Env> {
 
 		attachment.id = id.toString();
 		attachment.name = hello.name;
+		attachment.version = hello.version;
 		socket.serializeAttachment(attachment);
 
 		this.broadcast(encodeMemberJoined(id, hello.name));
@@ -286,7 +328,7 @@ export class Lobby extends DurableObject<Env> {
 		this.send(
 			socket,
 			encodeWelcome({
-				version: PROTOCOL_VERSION,
+				version: hello.version,
 				self: id,
 				lobby: decodeCode(meta.code),
 				owner: BigInt(meta.owner!),
@@ -364,6 +406,76 @@ export class Lobby extends DurableObject<Env> {
 		return true;
 	}
 
+	private async turnRequest(socket: WebSocket, member: bigint, frame: Uint8Array): Promise<void> {
+		decodeTurnRequest(frame);
+
+		const servers = await this.turnServers(socket, member);
+
+		if (this.members.get(member) !== socket) {
+			return;
+		}
+
+		this.send(
+			socket,
+			servers
+				? encodeTurnServers(servers)
+				: encodeError(ErrorCode.TurnUnavailable, "the relay has no TURN servers to give"),
+		);
+	}
+
+	// The member's last mint while it is young enough, and a new one
+	// otherwise. Requests that arrive during a mint share it.
+	private async turnServers(socket: WebSocket, member: bigint): Promise<TurnServer[] | undefined> {
+		const grant = await this.ctx.storage.get<TurnGrant>(turnKey(member));
+
+		if (grant && Date.now() - grant.minted < TURN_MINT_INTERVAL_MS) {
+			return grant.servers;
+		}
+
+		// A member that keeps asking while Cloudflare is failing does not turn
+		// each request into another call.
+		const failed = this.failedMints.get(member);
+
+		if (failed !== undefined && Date.now() - failed < TURN_MINT_FAILURE_BACKOFF_MS) {
+			return undefined;
+		}
+
+		let mint = this.minting.get(member);
+
+		if (!mint) {
+			mint = this.mint(socket, member).finally(() => this.minting.delete(member));
+			this.minting.set(member, mint);
+		}
+
+		return mint;
+	}
+
+	// Undefined where no TURN key is set or the mint fails. The grant is
+	// stored only for a member still here, so none outlives its member.
+	private async mint(socket: WebSocket, member: bigint): Promise<TurnServer[] | undefined> {
+		const { TURN_KEY_ID: keyId, TURN_KEY_API_TOKEN: apiToken } = this.env;
+
+		if (!keyId || !apiToken) {
+			return undefined;
+		}
+
+		const servers = await mintTurnServers(keyId, apiToken);
+
+		if (servers) {
+			this.failedMints.delete(member);
+		} else {
+			this.failedMints.set(member, Date.now());
+		}
+
+		if (servers && this.members.get(member) === socket) {
+			const grant: TurnGrant = { minted: Date.now(), servers };
+
+			this.ctx.storage.put(turnKey(member), grant);
+		}
+
+		return servers;
+	}
+
 	private dataOf(member: bigint): Map<string, string> {
 		let data = this.memberData.get(member);
 
@@ -437,6 +549,8 @@ export class Lobby extends DurableObject<Env> {
 		}
 
 		this.memberData.delete(id);
+		this.ctx.storage.delete(turnKey(id));
+		this.failedMints.delete(id);
 		this.broadcast(encodeMemberLeft(id));
 	}
 

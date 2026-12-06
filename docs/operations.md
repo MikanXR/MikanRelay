@@ -14,6 +14,30 @@ The Deploy workflow deploys the branch it is run on. It is run by hand from the 
 
 `npm run deploy` does the same from a checkout signed in with `wrangler login`.
 
+## TURN key
+
+A version 2 member can ask the relay for TURN servers, which the lobby's object mints from Cloudflare Realtime TURN. The mint needs a TURN key, held as two Worker secrets that are no part of `wrangler.jsonc`:
+
+- `TURN_KEY_ID`: the key's id
+- `TURN_KEY_API_TOKEN`: the key's secret, which Cloudflare shows once, when the key is created
+
+The key is created in the Cloudflare dashboard under Realtime, TURN Server. Each secret is set from a signed-in checkout, and Wrangler asks for its value:
+
+```
+npx wrangler secret put TURN_KEY_ID
+npx wrangler secret put TURN_KEY_API_TOKEN
+```
+
+`wrangler secret put` makes a new version of the Worker and deploys it at once. Replacing the key is the same two commands with the new key's values.
+
+With either secret unset the relay answers every `turn_request` with `error` `turn_unavailable` and calls nothing. The rest of the relay is unaffected, so the key is optional and the Deploy workflow does not check for it. Members then connect only where a direct path exists.
+
+The deployed relay runs with the key unset until the relay revokes credentials on leave and holds a mint budget, both listed in [plan.md](plan.md). A secret is removed with `npx wrangler secret delete`, which deploys at once as setting one does.
+
+For `npm run dev`, the two values go in a `.dev.vars` file beside `wrangler.jsonc`, which git ignores. Without it the local relay answers `turn_unavailable`.
+
+The relay logs the HTTP status of a mint Cloudflare refused. It never logs the key or a credential.
+
 ## Plan
 
 The service runs on the Workers Free plan. The free plan has no charges, so it needs no spending limit: an account past a daily allowance has further operations of that kind fail until 00:00 UTC.
@@ -49,6 +73,8 @@ A lobby whose members each exchange a frame with the owner 60 times a second cos
 This is computed from Cloudflare's published rates ($0.15 a million requests, $12.50 a million GB-seconds at 128 MB), not read from a bill. The Workers Paid plan's monthly allowance covers about 9 hours of a 6 member lobby before the rates apply. The free plan's 100,000 requests a day cover less than one such hour.
 
 A lobby whose members are connected but silent hibernates and bills nothing.
+
+TURN traffic is separate from all of the above. Cloudflare bills the data relayed through its TURN servers under the key at its [published rate](https://developers.cloudflare.com/realtime/turn/), on the account that owns the key. A mint costs one outbound request from the lobby's object. The relay sees none of the relayed traffic and sets no cap on it: a credential is good for one hour for whoever holds it, and any member of any lobby can ask for one.
 
 ## Measured latency
 

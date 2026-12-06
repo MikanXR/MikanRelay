@@ -16,6 +16,7 @@ It is a Cloudflare Worker with one Durable Object per lobby. The object holds th
 src/index.ts       the Worker: routes, rate limits, the code draw
 src/lobby.ts       the Lobby Durable Object
 src/protocol.ts    the frame codec and the protocol's limits
+src/turn.ts        the TURN credential mint
 src/code.ts        lobby codes
 test/              vitest, run inside the Workers runtime
 tools/load.mjs     a load and latency check against a running relay

@@ -11,6 +11,7 @@ import {
 	HELLO_TIMEOUT_MS,
 	MAX_CONTROL_FRAMES_PER_SECOND,
 	MAX_KEYS,
+	MIN_PROTOCOL_VERSION,
 	PROTOCOL_VERSION,
 	SHED_BUFFERED_BYTES,
 } from "../src/protocol";
@@ -37,7 +38,8 @@ describe("the front door", () => {
 	it("answers health with the protocol version", async () => {
 		const response = await request("/health", false);
 
-		expect(await response.json()).toEqual({ protocol_version: PROTOCOL_VERSION });
+		expect(PROTOCOL_VERSION).toBe(2);
+		expect(await response.json()).toEqual({ protocol_version: 2 });
 	});
 
 	it("refuses what is not a websocket upgrade", async () => {
@@ -126,13 +128,28 @@ describe("a lobby", () => {
 		);
 	});
 
-	it("refuses a hello of another protocol version", async () => {
-		const creator = await connect("/lobby/new");
+	it("refuses a hello of a protocol version it does not speak", async () => {
+		for (const version of [0, 3]) {
+			const creator = await connect("/lobby/new");
 
-		await expect(creator.hello("owner", 6, PROTOCOL_VERSION + 1)).rejects.toThrow();
-		expect(creator.frames).toContainEqual(
-			expect.objectContaining({ type: FrameType.Closed, reason: CloseReason.BadVersion }),
-		);
+			await expect(creator.hello("owner", 6, version)).rejects.toThrow();
+			expect(creator.frames).toContainEqual(
+				expect.objectContaining({ type: FrameType.Closed, reason: CloseReason.BadVersion }),
+			);
+		}
+	});
+
+	it("welcomes each member in the version it said, and forwards between the two", async () => {
+		const { owner, code, welcome } = await createLobby(6, MIN_PROTOCOL_VERSION);
+		const { member, welcome: joined } = await join(code, "guest", PROTOCOL_VERSION);
+
+		expect(welcome.version).toBe(1);
+		expect(joined.version).toBe(2);
+
+		member.sendPeer(FrameType.Reliable, owner.id, [1]);
+		owner.sendPeer(FrameType.Reliable, member.id, [2]);
+		expect(await owner.next(FrameType.Reliable)).toMatchObject({ member: member.id, payload: Uint8Array.of(1) });
+		expect(await member.next(FrameType.Reliable)).toMatchObject({ member: owner.id, payload: Uint8Array.of(2) });
 	});
 
 	it("closes a connection that says something else before hello", async () => {

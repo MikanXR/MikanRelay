@@ -11,6 +11,7 @@ import {
 	encodeDataWrite,
 	encodeHello,
 	encodePeer,
+	encodeTurnRequest,
 	type RelayFrame,
 	type Welcome,
 } from "../src/protocol";
@@ -90,6 +91,10 @@ export class Member {
 		this.socket.send(encodeDataWrite(FrameType.SetMemberData, key, value));
 	}
 
+	turnRequest(): void {
+		this.socket.send(encodeTurnRequest());
+	}
+
 	sendPeer(type: FrameType.Reliable | FrameType.Unreliable, to: bigint, payload: number[]): void {
 		this.socket.send(encodePeer(type, to, Uint8Array.from(payload)));
 	}
@@ -106,17 +111,17 @@ export async function connect(path: string): Promise<Member> {
 }
 
 // A lobby with its owner in it.
-export async function createLobby(memberCap = 6) {
+export async function createLobby(memberCap = 6, version = PROTOCOL_VERSION) {
 	const owner = await connect("/lobby/new");
-	const welcome = await owner.hello("owner", memberCap);
+	const welcome = await owner.hello("owner", memberCap, version);
 	const code = encodeCode(welcome.lobby);
 
 	return { owner, welcome, code, stub: env.LOBBY.getByName(code) };
 }
 
-export async function join(code: string, name: string) {
+export async function join(code: string, name: string, version = PROTOCOL_VERSION) {
 	const member = await connect(`/lobby/${code}`);
-	const welcome = await member.hello(name);
+	const welcome = await member.hello(name, 0, version);
 
 	return { member, welcome };
 }

@@ -23,11 +23,18 @@ A join is refused before the upgrade with an HTTP status:
 - `426`: the request is not a WebSocket upgrade
 - `429`: too many creates or joins from this address
 
-`GET /health` answers `200` with `{"protocol_version": 1}`.
+`GET /health` answers `200` with `{"protocol_version": 2}`, the newest version the relay speaks.
 
 The member's first frame is `hello`. The relay answers `welcome`, and from then on the member is in the lobby. A connection that sends no `hello` within 10 seconds is closed. A lobby cannot be joined until its owner's `hello` has landed.
 
 The relay answers WebSocket protocol pings. A member sends one at least every 30 seconds to keep an idle connection open.
+
+## Versions
+
+A member names its protocol version in `hello`. The relay speaks versions 1 and 2, and closes any other with `bad_version`. `welcome` carries the version the member named, and the relay holds the member to that version for the life of its connection. Members of both versions share a lobby.
+
+- Version 1: every frame in this document but `turn_request` and `turn_servers`. A `turn_request` from a version 1 member closes it with `malformed`, as any unknown type does.
+- Version 2: adds `turn_request`, `turn_servers`, and the `error` code `turn_unavailable`.
 
 ## Identity
 
@@ -51,6 +58,7 @@ All integers are little-endian. A frame is one type byte and then its fields in 
 | `0x01` | `hello` | `u16` protocol version, 32 bytes secret, `u8` member cap, `str8` name |
 | `0x02` | `set_lobby_data` | `str8` key, `str16` value |
 | `0x03` | `set_member_data` | `str8` key, `str16` value |
+| `0x04` | `turn_request` | none (version 2) |
 | `0x10` | `reliable` | `u64` member, `bytes` payload |
 | `0x11` | `unreliable` | `u64` member, `bytes` payload |
 
@@ -59,6 +67,8 @@ All integers are little-endian. A frame is one type byte and then its fields in 
 - `set_lobby_data`: the owner's alone. From any other member it is answered with `error` `not_owner`. An empty value removes the key.
 
 - `set_member_data`: writes a key of the sender's own data. An empty value removes the key.
+
+- `turn_request`: asks for STUN and TURN servers to reach another member through, for members that cannot connect directly. The relay answers the sender with `turn_servers`, or with `error` `turn_unavailable`. It is a control frame and counts toward that limit.
 
 - `reliable` and `unreliable`: a payload for one other member, which the relay does not read. The relay drops a frame for a member not in the lobby.
 
@@ -71,6 +81,7 @@ All integers are little-endian. A frame is one type byte and then its fields in 
 | `0x83` | `member_left` | `u64` member |
 | `0x84` | `lobby_data` | `str8` key, `str16` value |
 | `0x85` | `member_data` | `u64` member, `str8` key, `str16` value |
+| `0x86` | `turn_servers` | server list (version 2) |
 | `0x10` | `reliable` | `u64` member, `bytes` payload |
 | `0x11` | `unreliable` | `u64` member, `bytes` payload |
 | `0x8E` | `closed` | `u8` reason, `str8` text |
@@ -80,11 +91,15 @@ All integers are little-endian. A frame is one type byte and then its fields in 
 
 - A member list is a `u8` count, then for each member its `u64` id, its `str8` name, and its data list. It holds every member, the receiver included.
 
+- A server list is a `u8` count, then for each server its `u8` kind, its `str8` host, its `u16` port, its `str8` username, and its `str16` credential.
+
 - `welcome`: the lobby as it stands. The data center is the code of the Cloudflare location the lobby runs in, empty where the relay could not read it.
 
 - `member_joined`, `member_left`, `lobby_data`, `member_data`: a change since `welcome`, sent to every member but the one that caused it. The exceptions are the two data frames, which the writer receives too, as its confirmation.
 
 - `reliable` and `unreliable`: the sender's frame with the member field replaced by the sender's id.
+
+- `turn_servers`: the answer to `turn_request`, sent to the member that asked. Each server is one address to try. The username and the credential are empty for a STUN server, and are the short-lived TURN credential for the rest. A credential lasts one hour from its mint. The relay mints for a member at most once in 10 minutes, and a `turn_request` inside that time is answered with the same list, so a member asks again when it needs servers and not on a timer shorter than that. After a mint for a member fails, its requests are answered `turn_unavailable` for 30 seconds without another attempt.
 
 - `closed`: sent before the relay closes the connection.
 
@@ -108,6 +123,18 @@ All integers are little-endian. A frame is one type byte and then its fields in 
 | --- | --- | --- |
 | 1 | `not_owner` | `set_lobby_data` from a member that is not the owner |
 | 2 | `too_many_keys` | The write would pass the key limit |
+| 3 | `turn_unavailable` | `turn_request` on a relay with no TURN key, or one whose mint failed |
+
+Server kinds:
+
+| Value | Name | Meaning |
+| --- | --- | --- |
+| 0 | `stun` | A STUN server |
+| 1 | `turn_udp` | A TURN server reached over UDP |
+| 2 | `turn_tcp` | A TURN server reached over TCP |
+| 3 | `turn_tls` | A TURN server reached over TLS |
+
+A client ignores a server of a kind it does not know.
 
 ## Delivery
 
@@ -130,6 +157,10 @@ The relay forwards frames between two members in the order it received them. A W
 | Keys in a lobby's data, and in each member's | 32 |
 | Frame | 1 MiB |
 | Control frames from a member | 20 a second |
+| TURN mints for a member | 1 in 10 minutes |
+| Wait after a failed TURN mint | 30 seconds |
+| TURN credential lifetime | 1 hour |
+| Servers in a server list | 255 |
 | Creates from an address | 10 a minute |
 | Joins from an address | 30 a minute |
 
