@@ -13,9 +13,7 @@ Protecting a public relay. The service is open, its identities are free to mint,
 - [ ] A peer frame budget per member: a cap on messages a second and on bytes a second, sized to a real session with headroom, closing a member past it. Peer frames have no limit today, so two scripted members can spend the free plan's daily allowance in minutes.
 - [ ] A lobby that ends on its own: an idle timeout, or a cap on the messages a lobby forwards over its life, so an abandoned or scripted lobby does not run all day.
 - [ ] A switch that refuses new lobbies and leaves the open ones running, set as a Worker variable.
-- [ ] A departure that wakes a hibernated lobby is not settled: the closing socket is missing from the list the constructor rebuilds members from, so no `member_left` is sent, and an owner's close would not end the lobby or clear its stored member data and TURN grants. Seen in the test runtime only. Settle departures from the socket's attachment id.
-- [ ] Revoke on leave: when a member leaves, or its lobby ends, the relay revokes the TURN credential it minted for that member through Cloudflare's revoke call, so a credential lasts no longer than its lobby membership. Today it stays good for its full hour.
-- [ ] A TURN mint budget: a cap on mints for each lobby and for the whole relay in a day, answered `turn_unavailable` past it. Any member of any lobby can ask for a credential billed to the key, so the budget is what bounds the cost. The TURN key stays unset on the deployed relay until this and revoke on leave are in.
+- [ ] A departure that wakes a hibernated lobby is not settled: the closing socket is missing from the list the constructor rebuilds members from, so no `member_left` is sent, and an owner's close would not end the lobby or clear its stored member data. A member's TURN grant is still revoked, by the sweep the lobby runs when it starts. Seen in the test runtime only. Settle departures from the socket's attachment id.
 
 ## Later
 
@@ -27,6 +25,7 @@ Protecting a public relay. The service is open, its identities are free to mint,
 
 ## Open questions
 
+- [ ] What a revoke does to a relayed connection already using the credential. Cloudflare's pages say a connection is dropped a short while after its credential expires, and say nothing of a revoke. To be checked against the live service before a client relies on it.
 - [ ] What a real session sends, in messages and bytes a second for each member, which the peer frame budget is sized from. The engine's transport is not built yet.
 - [ ] Whether a person can be kept out at all without an account. An id is a random secret, so a blocked one returns as another. A storefront login or Turnstile on creation are the two ways to make one cost something.
 

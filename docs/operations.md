@@ -2,7 +2,7 @@
 
 ## Deployment
 
-The service is the Worker `mikan-relay` with the Durable Object class `Lobby`, configured in `wrangler.jsonc`.
+The service is the Worker `mikan-relay` with two Durable Object classes, configured in `wrangler.jsonc`: `Lobby`, one object for each lobby, and `MintBudget`, one object for the whole relay that counts the day's TURN mints.
 
 - `wss://relay.mikanxr.org`: the address a shipped client uses. The zone redirects plain HTTP, so it answers `wss://` alone.
 - The Worker's `workers.dev` address: answers plain `ws://` as well, for a client that has no TLS yet.
@@ -32,11 +32,29 @@ npx wrangler secret put TURN_KEY_API_TOKEN
 
 With either secret unset the relay answers every `turn_request` with `error` `turn_unavailable` and calls nothing. The rest of the relay is unaffected, so the key is optional and the Deploy workflow does not check for it. Members then connect only where a direct path exists.
 
-The deployed relay runs with the key unset until the relay revokes credentials on leave and holds a mint budget, both listed in [plan.md](plan.md). A secret is removed with `npx wrangler secret delete`, which deploys at once as setting one does.
+The relay revokes a credential when its member leaves and holds a mint budget, described below, so the key may be set on the deployed relay. A secret is removed with `npx wrangler secret delete`, which deploys at once as setting one does.
 
 For `npm run dev`, the two values go in a `.dev.vars` file beside `wrangler.jsonc`, which git ignores. Without it the local relay answers `turn_unavailable`.
 
-The relay logs the HTTP status of a mint Cloudflare refused. It never logs the key or a credential.
+The relay logs the HTTP status of a mint or a revoke Cloudflare refused. It never logs the key, a credential, or a credential's username.
+
+### Revoke on leave
+
+The lobby asks Cloudflare to revoke a member's credential when the member leaves, when the lobby ends, and when it mints a newer one for the same member. A lobby's object also revokes, each time it starts and each time a member leaves, any credential it still holds for a member that is not in the lobby. A revoke that fails is logged and not tried again: that credential runs out within its hour.
+
+### Mint budget
+
+Two budgets bound how many credentials the key is asked for. Only a mint that succeeds spends them, and a request past either is answered `turn_unavailable` with no call to Cloudflare.
+
+- A lobby mints at most 64 times over its life. The figure is the constant `TURN_LOBBY_MINT_BUDGET` in `src/protocol.ts`.
+
+- Every lobby together mints at most 500 times in one UTC day. The figure is the variable `TURN_DAILY_MINT_BUDGET` under `vars` in `wrangler.jsonc`, and changing it is an edit there and a deploy. A value that is absent or not a positive integer, zero included, means the default of 500, the constant of the same name in `src/protocol.ts`. To stop all minting, delete a secret.
+
+The day's count is held by the one `MintBudget` object, which every lobby asks before it mints. A lobby takes one of the day's mints before it calls Cloudflare and gives it back if the mint fails. The count of a day gone by is deleted at the first mint of the next.
+
+A lobby logs a warning the first time each budget refuses it, naming the budget.
+
+So the worst case is bounded: 500 credentials a day, each good for at most an hour, and for less when its member leaves. What the relay does not bound is the traffic relayed under a credential while it is good.
 
 ## Plan
 
@@ -74,7 +92,7 @@ This is computed from Cloudflare's published rates ($0.15 a million requests, $1
 
 A lobby whose members are connected but silent hibernates and bills nothing.
 
-TURN traffic is separate from all of the above. Cloudflare bills the data relayed through its TURN servers under the key at its [published rate](https://developers.cloudflare.com/realtime/turn/), on the account that owns the key. A mint costs one outbound request from the lobby's object. The relay sees none of the relayed traffic and sets no cap on it: a credential is good for one hour for whoever holds it, and any member of any lobby can ask for one.
+TURN traffic is separate from all of the above. Cloudflare bills the data relayed through its TURN servers under the key at its [published rate](https://developers.cloudflare.com/realtime/turn/), on the account that owns the key. A mint costs one outbound request from the lobby's object. The relay sees none of the relayed traffic and sets no cap on it. Any member of any lobby can ask for a credential, and what bounds the cost is the mint budget and the revoke on leave under TURN key: at most 500 credentials a day, each good for at most one hour and no longer than its member stays in its lobby. Each mint also costs one request to the `MintBudget` object.
 
 ## Measured latency
 

@@ -4,6 +4,7 @@
 import { normalizeCode, randomCode } from "./code";
 import { PROTOCOL_VERSION } from "./protocol";
 
+export { MintBudget } from "./budget";
 export { Lobby } from "./lobby";
 
 // A drawn code that is already a lobby is drawn again. Forty bits make a

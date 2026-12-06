@@ -1,12 +1,14 @@
-// TURN credentials: the call to Cloudflare that mints them, and its answer
-// read into the server list the protocol carries. The TURN key never leaves
-// the Worker, and neither it nor a minted credential is ever logged.
+// TURN credentials: the calls to Cloudflare that mint and revoke them, and
+// the mint's answer read into the server list the protocol carries. The TURN
+// key never leaves the Worker, and neither it nor a minted credential is ever
+// logged.
 
 import {
 	MAX_STR16_BYTES,
 	MAX_STR8_BYTES,
 	MAX_TURN_SERVERS,
 	TURN_CREDENTIAL_TTL_SECONDS,
+	TURN_DAILY_MINT_BUDGET,
 	TurnServerKind,
 	byteLength,
 	type TurnServer,
@@ -21,8 +23,28 @@ const DEFAULT_TLS_PORT = 5349;
 
 const ICE_URL = /^(stun|turns?):(\[[^\]]+\]|[^:?[\]]+)(?::(\d{1,5}))?(?:\?transport=(\w+))?$/i;
 
+// One mint: its servers, and the username they share, which names the
+// credential in a revoke.
+export interface TurnMint {
+	username: string;
+	servers: TurnServer[];
+}
+
 function mintUrl(keyId: string): string {
 	return `${MINT_ORIGIN}/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate-ice-servers`;
+}
+
+function revokeUrl(keyId: string, username: string): string {
+	return `${MINT_ORIGIN}/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/${encodeURIComponent(username)}/revoke`;
+}
+
+// The relay's daily mint budget as its configuration gives it. Anything but a
+// positive integer, zero included, is the default.
+export function dailyMintBudget(configured: unknown): number {
+	const value =
+		typeof configured === "string" && /^\d+$/.test(configured.trim()) ? Number(configured) : configured;
+
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : TURN_DAILY_MINT_BUDGET;
 }
 
 // One URL of an ICE server entry as a server, or undefined where it does not
@@ -104,8 +126,9 @@ export function parseIceServers(body: unknown): TurnServer[] | undefined {
 }
 
 // Asks Cloudflare for credentials under the TURN key. Undefined where the
-// call fails, Cloudflare answers with an error, or the answer holds no server.
-export async function mintTurnServers(keyId: string, apiToken: string): Promise<TurnServer[] | undefined> {
+// call fails, Cloudflare answers with an error, or the answer holds no TURN
+// server.
+export async function mintTurnServers(keyId: string, apiToken: string): Promise<TurnMint | undefined> {
 	// A timer cleared when the call settles, so none is left pending to hold
 	// the lobby's object in memory.
 	const abort = new AbortController();
@@ -126,12 +149,41 @@ export async function mintTurnServers(keyId: string, apiToken: string): Promise<
 		}
 
 		const servers = parseIceServers(await response.json());
+		const username = servers?.find((server) => server.username)?.username;
 
-		return servers?.length ? servers : undefined;
+		return servers && username ? { username, servers } : undefined;
 	} catch {
 		console.warn("the TURN mint failed");
 
 		return undefined;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+// Asks Cloudflare to revoke the credential a mint made. It never throws, and
+// a revoke that fails is logged without the username: the credential then
+// runs out on its own.
+export async function revokeTurnCredential(keyId: string, apiToken: string, username: string): Promise<boolean> {
+	const abort = new AbortController();
+	const timer = setTimeout(() => abort.abort(), MINT_TIMEOUT_MS);
+
+	try {
+		const response = await fetch(revokeUrl(keyId, username), {
+			method: "POST",
+			headers: { Authorization: `Bearer ${apiToken}` },
+			signal: abort.signal,
+		});
+
+		if (!response.ok) {
+			console.warn(`the TURN revoke answered ${response.status}`);
+		}
+
+		return response.ok;
+	} catch {
+		console.warn("the TURN revoke failed");
+
+		return false;
 	} finally {
 		clearTimeout(timer);
 	}

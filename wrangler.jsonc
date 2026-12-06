@@ -9,9 +9,17 @@
 	"routes": [{ "pattern": "relay.mikanxr.org", "custom_domain": true }],
 	"observability": { "enabled": true },
 	"durable_objects": {
-		"bindings": [{ "name": "LOBBY", "class_name": "Lobby" }]
+		"bindings": [
+			{ "name": "LOBBY", "class_name": "Lobby" },
+			{ "name": "MINT_BUDGET", "class_name": "MintBudget" }
+		]
 	},
-	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["Lobby"] }],
+	"migrations": [
+		{ "tag": "v1", "new_sqlite_classes": ["Lobby"] },
+		{ "tag": "v2", "new_sqlite_classes": ["MintBudget"] }
+	],
+	// How many TURN credentials every lobby together mints in one UTC day.
+	"vars": { "TURN_DAILY_MINT_BUDGET": 500 },
 	"ratelimits": [
 		{ "name": "CREATE_LIMIT", "namespace_id": "4701", "simple": { "limit": 10, "period": 60 } },
 		{ "name": "JOIN_LIMIT", "namespace_id": "4702", "simple": { "limit": 30, "period": 60 } }

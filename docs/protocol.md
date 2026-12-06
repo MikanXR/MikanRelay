@@ -70,6 +70,13 @@ All integers are little-endian. A frame is one type byte and then its fields in 
 
 - `turn_request`: asks for STUN and TURN servers to reach another member through, for members that cannot connect directly. The relay answers the sender with `turn_servers`, or with `error` `turn_unavailable`. It is a control frame and counts toward that limit.
 
+	`turn_unavailable` has four causes, which the member cannot tell apart:
+
+	- the relay holds no TURN key
+	- the mint failed
+	- the lobby has spent its mint budget
+	- the relay has spent its mint budget for the day
+
 - `reliable` and `unreliable`: a payload for one other member, which the relay does not read. The relay drops a frame for a member not in the lobby.
 
 ## Frames the relay sends
@@ -99,7 +106,11 @@ All integers are little-endian. A frame is one type byte and then its fields in 
 
 - `reliable` and `unreliable`: the sender's frame with the member field replaced by the sender's id.
 
-- `turn_servers`: the answer to `turn_request`, sent to the member that asked. Each server is one address to try. The username and the credential are empty for a STUN server, and are the short-lived TURN credential for the rest. A credential lasts one hour from its mint. The relay mints for a member at most once in 10 minutes, and a `turn_request` inside that time is answered with the same list, so a member asks again when it needs servers and not on a timer shorter than that. After a mint for a member fails, its requests are answered `turn_unavailable` for 30 seconds without another attempt.
+- `turn_servers`: the answer to `turn_request`, sent to the member that asked. Each server is one address to try. The username and the credential are empty for a STUN server, and are the short-lived TURN credential for the rest. A credential lasts one hour from its mint. The relay mints for a member at most once in 10 minutes, and a `turn_request` inside that time is answered with the same list, so a member asks again when it needs servers and not on a timer shorter than that. After a mint for a member fails, its requests are answered `turn_unavailable` for 30 seconds without another attempt. A lobby the relay's daily budget has refused is answered `turn_unavailable` for the rest of that UTC day.
+
+	A lobby mints at most 64 times over its life, and every lobby together mints at most 500 times in one UTC day, a figure the relay's operator can change. A request that would need a mint past either budget is answered `turn_unavailable`. A request answered with the last list spends neither, and neither does a mint that fails.
+
+	The relay revokes a member's credential when the member leaves the lobby, when the lobby ends, and when it mints a newer one for the same member. Revoking a credential ends relayed traffic that uses it, so a member keeps its lobby connection open for as long as it needs its TURN servers, and moves to the new list when a later `turn_request` is answered with one.
 
 - `closed`: sent before the relay closes the connection.
 
@@ -123,7 +134,7 @@ All integers are little-endian. A frame is one type byte and then its fields in 
 | --- | --- | --- |
 | 1 | `not_owner` | `set_lobby_data` from a member that is not the owner |
 | 2 | `too_many_keys` | The write would pass the key limit |
-| 3 | `turn_unavailable` | `turn_request` on a relay with no TURN key, or one whose mint failed |
+| 3 | `turn_unavailable` | `turn_request` on a relay with no TURN key, one whose mint failed, or one past the lobby's or the relay's mint budget |
 
 Server kinds:
 
@@ -159,6 +170,8 @@ The relay forwards frames between two members in the order it received them. A W
 | Control frames from a member | 20 a second |
 | TURN mints for a member | 1 in 10 minutes |
 | Wait after a failed TURN mint | 30 seconds |
+| TURN mints in a lobby's life | 64 |
+| TURN mints by every lobby in one UTC day | 500, unless the relay's operator sets another figure |
 | TURN credential lifetime | 1 hour |
 | Servers in a server list | 255 |
 | Creates from an address | 10 a minute |

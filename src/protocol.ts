@@ -25,6 +25,11 @@ export const TURN_MINT_INTERVAL_MS = 10 * 60 * 1000;
 // How long a member is answered `turn_unavailable` after a mint for it failed,
 // without another call to Cloudflare.
 export const TURN_MINT_FAILURE_BACKOFF_MS = 30 * 1000;
+// How many credentials a lobby mints over its life, and how many every lobby
+// together mints in one UTC day where the relay's configuration names no
+// other figure.
+export const TURN_LOBBY_MINT_BUDGET = 64;
+export const TURN_DAILY_MINT_BUDGET = 500;
 
 // What the width of a count or a length field holds.
 export const MAX_TURN_SERVERS = 255;

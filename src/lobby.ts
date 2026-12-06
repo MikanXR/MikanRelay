@@ -24,6 +24,7 @@ import {
 	PEER_HEADER_BYTES,
 	PROTOCOL_VERSION,
 	SHED_BUFFERED_BYTES,
+	TURN_LOBBY_MINT_BUDGET,
 	TURN_MINT_FAILURE_BACKOFF_MS,
 	TURN_MINT_INTERVAL_MS,
 	TURN_PROTOCOL_VERSION,
@@ -41,7 +42,8 @@ import {
 	type MemberRecord,
 	type TurnServer,
 } from "./protocol";
-import { mintTurnServers } from "./turn";
+import { MINT_BUDGET_NAME, utcDay } from "./budget";
+import { mintTurnServers, revokeTurnCredential } from "./turn";
 
 // The TURN key, which is two secrets and no part of the Wrangler
 // configuration. Both are absent on a relay that hands out no TURN servers.
@@ -71,11 +73,16 @@ interface Attachment {
 	version?: number;
 }
 
-// What storage holds of a member's last TURN mint.
+// What storage holds of a member's last TURN mint. `username` is the one its
+// TURN servers share, which names the credential in a revoke.
 interface TurnGrant {
 	minted: number;
+	username: string;
 	servers: TurnServer[];
 }
+
+// The two budgets a mint is held to.
+type Budget = "lobby" | "relay";
 
 interface ControlBudget {
 	second: number;
@@ -85,6 +92,8 @@ interface ControlBudget {
 const META_KEY = "meta";
 const DATA_PREFIX = "data:";
 const TURN_PREFIX = "turn:";
+const MINTS_KEY = "mints";
+const REFUSED_PREFIX = "refused:";
 const LOBBY_SCOPE = "lobby";
 const WEBSOCKET_POLICY_VIOLATION = 1008;
 const DATA_CENTER_TIMEOUT_MS = 1000;
@@ -105,6 +114,17 @@ export class Lobby extends DurableObject<RelayEnv> {
 	private budgets = new WeakMap<WebSocket, ControlBudget>();
 	private minting = new Map<bigint, Promise<TurnServer[] | undefined>>();
 
+	// How many mints have succeeded over the lobby's life, and the budgets
+	// whose first refusal has been logged.
+	private mints = 0;
+	private refusedBy = new Set<string>();
+
+	// The UTC day the relay's budget last refused this lobby. The budget is
+	// not asked again that day, so a member that keeps asking costs no
+	// further call to it. Kept in memory only, and aged by the tests through
+	// the instance.
+	relayRefusedDay: string | undefined;
+
 	// When a member's last mint failed. Kept in memory only: a lobby that
 	// hibernates has stopped asking. The tests age it through the instance.
 	failedMints = new Map<bigint, number>();
@@ -118,10 +138,17 @@ export class Lobby extends DurableObject<RelayEnv> {
 
 		ctx.blockConcurrencyWhile(async () => {
 			const stored = await ctx.storage.list<unknown>();
+			const grants = new Map<string, TurnGrant>();
 
 			for (const [key, value] of stored) {
 				if (key === META_KEY) {
 					this.meta = value as Meta;
+				} else if (key === MINTS_KEY) {
+					this.mints = value as number;
+				} else if (key.startsWith(REFUSED_PREFIX)) {
+					this.refusedBy.add(key.slice(REFUSED_PREFIX.length));
+				} else if (key.startsWith(TURN_PREFIX)) {
+					grants.set(key, value as TurnGrant);
 				} else if (key.startsWith(DATA_PREFIX)) {
 					const rest = key.slice(DATA_PREFIX.length);
 					const split = rest.indexOf(":");
@@ -143,6 +170,8 @@ export class Lobby extends DurableObject<RelayEnv> {
 					this.members.set(BigInt(attachment.id), socket);
 				}
 			}
+
+			this.sweepGrants(grants);
 		});
 	}
 
@@ -424,7 +453,8 @@ export class Lobby extends DurableObject<RelayEnv> {
 	}
 
 	// The member's last mint while it is young enough, and a new one
-	// otherwise. Requests that arrive during a mint share it.
+	// otherwise, where the relay holds a TURN key and the lobby is inside its
+	// budget. Requests that arrive during a mint share it.
 	private async turnServers(socket: WebSocket, member: bigint): Promise<TurnServer[] | undefined> {
 		const grant = await this.ctx.storage.get<TurnGrant>(turnKey(member));
 
@@ -443,37 +473,133 @@ export class Lobby extends DurableObject<RelayEnv> {
 		let mint = this.minting.get(member);
 
 		if (!mint) {
-			mint = this.mint(socket, member).finally(() => this.minting.delete(member));
+			const { TURN_KEY_ID: keyId, TURN_KEY_API_TOKEN: apiToken } = this.env;
+
+			if (!keyId || !apiToken) {
+				return undefined;
+			}
+
+			// The mints under way count, so the lobby never passes its budget.
+			if (this.mints + this.minting.size >= TURN_LOBBY_MINT_BUDGET) {
+				this.refused("lobby");
+
+				return undefined;
+			}
+
+			mint = this.mint(socket, member, keyId, apiToken, grant?.username).finally(() =>
+				this.minting.delete(member),
+			);
 			this.minting.set(member, mint);
 		}
 
 		return mint;
 	}
 
-	// Undefined where no TURN key is set or the mint fails. The grant is
-	// stored only for a member still here, so none outlives its member.
-	private async mint(socket: WebSocket, member: bigint): Promise<TurnServer[] | undefined> {
-		const { TURN_KEY_ID: keyId, TURN_KEY_API_TOKEN: apiToken } = this.env;
-
-		if (!keyId || !apiToken) {
+	// Undefined where the relay's budget for the day is spent or the mint
+	// fails. One of the day's mints is taken before the call and given back
+	// if it fails, so the budgets count the mints that succeed. The grant is
+	// stored only for a member still here, and a credential minted for one
+	// that left is revoked at once, so none outlives its member.
+	private async mint(
+		socket: WebSocket,
+		member: bigint,
+		keyId: string,
+		apiToken: string,
+		replaced: string | undefined,
+	): Promise<TurnServer[] | undefined> {
+		if (this.relayRefusedDay === utcDay()) {
 			return undefined;
 		}
 
-		const servers = await mintTurnServers(keyId, apiToken);
+		const relayBudget = this.env.MINT_BUDGET.getByName(MINT_BUDGET_NAME);
+		let day: string | undefined;
 
-		if (servers) {
-			this.failedMints.delete(member);
-		} else {
+		try {
+			day = await relayBudget.reserve();
+		} catch {
+			console.warn("the relay's TURN mint budget could not be reached");
+
+			return undefined;
+		}
+
+		if (day === undefined) {
+			this.relayRefusedDay = utcDay();
+			this.refused("relay");
+
+			return undefined;
+		}
+
+		const minted = await mintTurnServers(keyId, apiToken);
+
+		if (!minted) {
 			this.failedMints.set(member, Date.now());
+
+			try {
+				await relayBudget.release(day);
+			} catch {
+				console.warn("a failed TURN mint was not given back to the relay's budget");
+			}
+
+			return undefined;
 		}
 
-		if (servers && this.members.get(member) === socket) {
-			const grant: TurnGrant = { minted: Date.now(), servers };
+		this.failedMints.delete(member);
 
-			this.ctx.storage.put(turnKey(member), grant);
+		if (!this.meta || this.members.get(member) !== socket) {
+			this.revoke(minted.username);
+
+			return minted.servers;
 		}
 
-		return servers;
+		const grant: TurnGrant = { minted: Date.now(), username: minted.username, servers: minted.servers };
+
+		this.ctx.storage.put(MINTS_KEY, this.mints + 1);
+		this.mints++;
+		this.ctx.storage.put(turnKey(member), grant);
+
+		if (replaced) {
+			this.revoke(replaced);
+		}
+
+		return minted.servers;
+	}
+
+	// Logs the first time each budget refuses this lobby a mint.
+	private refused(budget: Budget): void {
+		if (!this.meta || this.refusedBy.has(budget)) {
+			return;
+		}
+
+		this.ctx.storage.put(REFUSED_PREFIX + budget, true);
+		this.refusedBy.add(budget);
+		console.warn(
+			budget === "lobby"
+				? "a lobby is past its TURN mint budget"
+				: "a lobby was refused a TURN mint by the relay's daily budget",
+		);
+	}
+
+	// Asks Cloudflare to revoke a credential, without holding up the caller.
+	// The object stays in memory until the call settles.
+	private revoke(username: string): void {
+		const { TURN_KEY_ID: keyId, TURN_KEY_API_TOKEN: apiToken } = this.env;
+
+		if (!keyId || !apiToken || !username) {
+			return;
+		}
+
+		this.ctx.waitUntil(revokeTurnCredential(keyId, apiToken, username));
+	}
+
+	// Revokes and deletes every grant whose member is not in the lobby, which
+	// covers a member whose leaving was never settled here.
+	private sweepGrants(grants: Map<string, TurnGrant>): void {
+		for (const [key, grant] of grants) {
+			if (!this.members.has(BigInt(key.slice(TURN_PREFIX.length)))) {
+				this.ctx.storage.delete(key);
+				this.revoke(grant.username);
+			}
+		}
 	}
 
 	private dataOf(member: bigint): Map<string, string> {
@@ -549,9 +675,12 @@ export class Lobby extends DurableObject<RelayEnv> {
 		}
 
 		this.memberData.delete(id);
-		this.ctx.storage.delete(turnKey(id));
 		this.failedMints.delete(id);
 		this.broadcast(encodeMemberLeft(id));
+
+		// The member's own grant, now that it is not in the lobby, and any
+		// other left behind.
+		this.sweepGrants(await this.ctx.storage.list<TurnGrant>({ prefix: TURN_PREFIX }));
 	}
 
 	private async closeLobby(reason: CloseReason, text: string): Promise<void> {
@@ -565,6 +694,12 @@ export class Lobby extends DurableObject<RelayEnv> {
 
 		this.lobbyData.clear();
 		this.memberData.clear();
+		this.mints = 0;
+		this.refusedBy.clear();
+
+		for (const grant of (await this.ctx.storage.list<TurnGrant>({ prefix: TURN_PREFIX })).values()) {
+			this.revoke(grant.username);
+		}
 
 		await this.ctx.storage.deleteAlarm();
 		await this.ctx.storage.deleteAll();
