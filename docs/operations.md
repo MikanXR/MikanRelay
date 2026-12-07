@@ -12,7 +12,9 @@ The Deploy workflow deploys the branch it is run on. It is run by hand from the 
 - `CLOUDFLARE_API_TOKEN`: a token made from Cloudflare's "Edit Cloudflare Workers" template, which covers the Worker and its custom domain
 - `CLOUDFLARE_ACCOUNT_ID`: the account the Worker belongs to
 
-`npm run deploy` does the same from a checkout signed in with `wrangler login`.
+Two more are optional, and hold the TURN key described below: `TURN_KEY_ID` and `TURN_KEY_API_TOKEN`. When both are set, the workflow uploads them with the version it deploys as the Worker secrets of the same names.
+
+`npm run deploy` deploys from a checkout signed in with `wrangler login`. It uploads no secrets.
 
 ## TURN key
 
@@ -21,18 +23,22 @@ A version 2 member can ask the relay for TURN servers, which the lobby's object 
 - `TURN_KEY_ID`: the key's id
 - `TURN_KEY_API_TOKEN`: the key's secret, which Cloudflare shows once, when the key is created
 
-The key is created in the Cloudflare dashboard under Realtime, TURN Server. Each secret is set from a signed-in checkout, and Wrangler asks for its value:
+The key is created in the Cloudflare dashboard under Realtime, TURN Server. Its two values are kept as the repository secrets `TURN_KEY_ID` and `TURN_KEY_API_TOKEN`, and the Deploy workflow uploads them to the Worker. Replacing the key is an edit to the two repository secrets and a run of the workflow.
+
+A deploy only adds or replaces Worker secrets. A run with either repository secret missing uploads neither and leaves the Worker's secrets as they were, so deleting the repository secrets does not take the key off the relay.
+
+Each secret can also be set from a signed-in checkout, where Wrangler asks for its value:
 
 ```
 npx wrangler secret put TURN_KEY_ID
 npx wrangler secret put TURN_KEY_API_TOKEN
 ```
 
-`wrangler secret put` makes a new version of the Worker and deploys it at once. Replacing the key is the same two commands with the new key's values.
+`wrangler secret put` makes a new version of the Worker and deploys it at once. A value set this way is replaced by the next Deploy run that has the repository secrets.
 
-With either secret unset the relay answers every `turn_request` with `error` `turn_unavailable` and calls nothing. The rest of the relay is unaffected, so the key is optional and the Deploy workflow does not check for it. Members then connect only where a direct path exists.
+With either Worker secret unset the relay answers every `turn_request` with `error` `turn_unavailable` and calls nothing. The rest of the relay is unaffected, so the key is optional. Members then connect only where a direct path exists.
 
-The relay revokes a credential when its member leaves and holds a mint budget, described below, so the key may be set on the deployed relay. A secret is removed with `npx wrangler secret delete`, which deploys at once as setting one does.
+The relay revokes a credential when its member leaves and holds a mint budget, described below, so the key may be set on the deployed relay. A Worker secret is removed with `npx wrangler secret delete`, which deploys at once as setting one does.
 
 For `npm run dev`, the two values go in a `.dev.vars` file beside `wrangler.jsonc`, which git ignores. Without it the local relay answers `turn_unavailable`.
 
