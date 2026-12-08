@@ -1,11 +1,12 @@
 // The wire protocol's constants and its frame codec. docs/protocol.md is the
 // contract, and every value here is one it states.
 
-// The newest version the relay speaks, the oldest it still accepts, and the
-// first that knows the TURN frames.
-export const PROTOCOL_VERSION = 2;
+// The newest version the relay speaks, the oldest it still accepts, the
+// first that knows the TURN frames, and the first that knows held lobbies.
+export const PROTOCOL_VERSION = 3;
 export const MIN_PROTOCOL_VERSION = 1;
 export const TURN_PROTOCOL_VERSION = 2;
+export const HOLD_PROTOCOL_VERSION = 3;
 
 export const SECRET_BYTES = 32;
 export const MIN_MEMBERS = 2;
@@ -17,6 +18,14 @@ export const MAX_KEYS = 32;
 export const MAX_FRAME_BYTES = 1024 * 1024;
 export const MAX_CONTROL_FRAMES_PER_SECOND = 20;
 export const HELLO_TIMEOUT_MS = 10_000;
+
+// How long a held lobby's code stays its holder's after the owner leaves.
+export const HOLD_MS = 30 * 24 * 60 * 60 * 1000;
+
+// The flags a hello and a welcome end with from HOLD_PROTOCOL_VERSION on. The
+// hold bit is the only one a hello may set.
+export const HELLO_FLAG_HOLD = 0x01;
+export const WELCOME_FLAG_HELD = 0x01;
 
 // How long a minted TURN credential lasts, and how long a member waits
 // between two mints. A request inside the wait is answered with the last list.
@@ -68,6 +77,8 @@ export enum CloseReason {
 	Malformed = 5,
 	Rate = 6,
 	Full = 7,
+	OwnerAway = 8,
+	NotHeld = 9,
 }
 
 export enum ErrorCode {
@@ -98,6 +109,9 @@ export interface Hello {
 	secret: Uint8Array;
 	memberCap: number;
 	name: string;
+	// Whether the lobby this member creates is to be held. False below
+	// HOLD_PROTOCOL_VERSION, where the frame has no flags.
+	hold: boolean;
 }
 
 export interface DataWrite {
@@ -120,6 +134,8 @@ export interface Welcome {
 	dataCenter: string;
 	members: MemberRecord[];
 	data: Map<string, string>;
+	// Whether the lobby is held. Not sent below HOLD_PROTOCOL_VERSION.
+	held: boolean;
 }
 
 const encoder = new TextEncoder();
@@ -185,6 +201,10 @@ class Reader {
 
 	str16(limit: number): string {
 		return this.text(this.u16(), limit);
+	}
+
+	atEnd(): boolean {
+		return this.offset === this.bytes.byteLength;
 	}
 
 	end(): void {
@@ -284,9 +304,24 @@ export function decodeHello(frame: Uint8Array): Hello {
 		secret: reader.raw(SECRET_BYTES).slice(),
 		memberCap: reader.u8(),
 		name: "",
+		hold: false,
 	};
 
 	hello.name = reader.str8(MAX_NAME_BYTES);
+
+	// A hello that names a later version than the relay speaks may be shaped
+	// as an earlier one, and is refused for its version, not its shape. So the
+	// flags are read where they are present.
+	if (hello.version >= HOLD_PROTOCOL_VERSION && !reader.atEnd()) {
+		const flags = reader.u8();
+
+		if ((flags & ~HELLO_FLAG_HOLD) !== 0) {
+			throw new MalformedFrame("a hello sets a flag the relay does not know");
+		}
+
+		hello.hold = (flags & HELLO_FLAG_HOLD) !== 0;
+	}
+
 	reader.end();
 
 	return hello;
@@ -317,13 +352,18 @@ export function decodeTurnRequest(frame: Uint8Array): void {
 }
 
 export function encodeHello(hello: Hello): Uint8Array {
-	return new Writer()
+	const writer = new Writer()
 		.u8(FrameType.Hello)
 		.u16(hello.version)
 		.raw(hello.secret)
 		.u8(hello.memberCap)
-		.str8(hello.name)
-		.finish();
+		.str8(hello.name);
+
+	if (hello.version >= HOLD_PROTOCOL_VERSION) {
+		writer.u8(hello.hold ? HELLO_FLAG_HOLD : 0);
+	}
+
+	return writer.finish();
 }
 
 export function encodeDataWrite(
@@ -363,7 +403,13 @@ export function encodeWelcome(welcome: Welcome): Uint8Array {
 		writer.u64(member.id).str8(member.name).data(member.data);
 	}
 
-	return writer.data(welcome.data).finish();
+	writer.data(welcome.data);
+
+	if (welcome.version >= HOLD_PROTOCOL_VERSION) {
+		writer.u8(welcome.held ? WELCOME_FLAG_HELD : 0);
+	}
+
+	return writer.finish();
 }
 
 export function encodeMemberJoined(member: bigint, name: string): Uint8Array {
@@ -455,10 +501,11 @@ export function decodeRelayFrame(frame: Uint8Array): RelayFrame {
 			}
 
 			const data = readData(reader);
+			const held = version >= HOLD_PROTOCOL_VERSION && (reader.u8() & WELCOME_FLAG_HELD) !== 0;
 
 			reader.end();
 
-			return { type, version, self, lobby, owner, memberCap, dataCenter, members, data };
+			return { type, version, self, lobby, owner, memberCap, dataCenter, members, data, held };
 		}
 
 		case FrameType.MemberJoined: {

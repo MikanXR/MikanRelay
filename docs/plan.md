@@ -13,6 +13,7 @@ Protecting a public relay. The service is open, its identities are free to mint,
 - [ ] A peer frame budget per member: a cap on messages a second and on bytes a second, sized to a real session with headroom, closing a member past it. Peer frames have no limit today, so two scripted members can spend the free plan's daily allowance in minutes.
 - [ ] A lobby that ends on its own: an idle timeout, or a cap on the messages a lobby forwards over its life, so an abandoned or scripted lobby does not run all day.
 - [ ] A switch that refuses new lobbies and leaves the open ones running, set as a Worker variable.
+- [ ] A cap on the codes one address holds. A held lobby keeps its code for 30 days after its owner leaves, and only the limit on creates bounds how many an address makes.
 
 ## Later
 

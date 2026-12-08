@@ -9,13 +9,15 @@ import {
 	ErrorCode,
 	FrameType,
 	HELLO_TIMEOUT_MS,
+	HOLD_MS,
+	HOLD_PROTOCOL_VERSION,
 	MAX_CONTROL_FRAMES_PER_SECOND,
 	MAX_KEYS,
 	MIN_PROTOCOL_VERSION,
 	PROTOCOL_VERSION,
 	SHED_BUFFERED_BYTES,
 } from "../src/protocol";
-import { connect, createLobby, join, request, settle } from "./client";
+import { connect, createHeldLobby, createLobby, join, reopen, request, settle } from "./client";
 
 // The one lobby whose creator has not said hello, found through storage since
 // its code is not told until the welcome.
@@ -38,8 +40,8 @@ describe("the front door", () => {
 	it("answers health with the protocol version", async () => {
 		const response = await request("/health", false);
 
-		expect(PROTOCOL_VERSION).toBe(2);
-		expect(await response.json()).toEqual({ protocol_version: 2 });
+		expect(PROTOCOL_VERSION).toBe(3);
+		expect(await response.json()).toEqual({ protocol_version: 3 });
 	});
 
 	it("refuses what is not a websocket upgrade", async () => {
@@ -129,7 +131,7 @@ describe("a lobby", () => {
 	});
 
 	it("refuses a hello of a protocol version it does not speak", async () => {
-		for (const version of [0, 3]) {
+		for (const version of [0, PROTOCOL_VERSION + 1]) {
 			const creator = await connect("/lobby/new");
 
 			await expect(creator.hello("owner", 6, version)).rejects.toThrow();
@@ -144,7 +146,7 @@ describe("a lobby", () => {
 		const { member, welcome: joined } = await join(code, "guest", PROTOCOL_VERSION);
 
 		expect(welcome.version).toBe(1);
-		expect(joined.version).toBe(2);
+		expect(joined.version).toBe(PROTOCOL_VERSION);
 
 		member.sendPeer(FrameType.Reliable, owner.id, [1]);
 		owner.sendPeer(FrameType.Reliable, member.id, [2]);
@@ -376,10 +378,255 @@ function storedIn(stub: DurableObjectStub) {
 	return runInDurableObject(stub, async (_instance: Lobby, state) => await state.storage.list<unknown>());
 }
 
+type StoredMeta = { code: string; owner?: string; holder?: string; heldUntil?: number };
+
 // The frame a refused connection was told why with.
 function closedWith(reason: CloseReason) {
 	return expect.objectContaining({ type: FrameType.Closed, reason });
 }
+
+describe("a held lobby", () => {
+	it("is told to its owner as held, and an ordinary lobby as not", async () => {
+		expect((await createHeldLobby()).welcome.held).toBe(true);
+		expect((await createLobby()).welcome.held).toBe(false);
+	});
+
+	it("is not held for an owner whose version cannot ask", async () => {
+		const { owner, welcome, code, stub } = await createHeldLobby(HOLD_PROTOCOL_VERSION - 1);
+
+		expect(welcome.held).toBe(false);
+		owner.socket.close(1000);
+		await settle();
+		expect((await request(`/lobby/${code}`)).status).toBe(404);
+		expect((await storedIn(stub)).size).toBe(0);
+	});
+
+	it("is told as held to a member that joins", async () => {
+		const { code } = await createHeldLobby();
+
+		expect((await join(code, "guest")).welcome.held).toBe(true);
+		expect((await join((await createHeldLobby()).code, "earlier", 2)).welcome.held).toBe(false);
+	});
+
+	it("keeps its code and nothing else when its owner leaves", async () => {
+		const { owner, code, stub } = await createHeldLobby();
+		const { member } = await join(code, "guest");
+		const before = Date.now();
+
+		owner.setLobbyData("k", "v");
+		member.setMemberData("peer_port", "7");
+		await member.next(FrameType.LobbyData);
+		await owner.next(FrameType.MemberData);
+		owner.socket.close(1000);
+		await member.untilClosed();
+		expect(member.frames).toContainEqual(closedWith(CloseReason.OwnerLeft));
+
+		const stored = await storedIn(stub);
+		const meta = stored.get("meta") as StoredMeta;
+
+		expect([...stored.keys()]).toEqual(["meta"]);
+		expect(meta.code).toBe(code);
+		expect(meta.owner).toBeUndefined();
+		expect(meta.holder).toMatch(/^[0-9a-f]{64}$/);
+		expect(meta.heldUntil).toBeGreaterThanOrEqual(before + HOLD_MS);
+		expect(meta.heldUntil).toBeLessThanOrEqual(Date.now() + HOLD_MS);
+	});
+
+	it("turns a joiner away while its owner is away, over the socket", async () => {
+		const { owner, code } = await createHeldLobby();
+
+		owner.socket.close(1000);
+		await settle();
+
+		const early = await connect(`/lobby/${code}`);
+
+		await early.untilClosed();
+		expect(early.frames).toContainEqual(closedWith(CloseReason.OwnerAway));
+	});
+
+	it("is never drawn for another lobby while it is held", async () => {
+		const { owner, code, stub } = await createHeldLobby();
+
+		owner.socket.close(1000);
+		await settle();
+
+		const response = await stub.fetch(
+			new Request(`https://lobby/create/${code}`, { headers: { Upgrade: "websocket" } }),
+		);
+
+		expect(response.status).toBe(409);
+	});
+
+	it("is reopened under its code by the secret that held it", async () => {
+		const { owner, code, stub } = await createHeldLobby();
+
+		owner.setLobbyData("k", "v");
+		await owner.next(FrameType.LobbyData);
+		owner.socket.close(1000);
+		await settle();
+
+		const back = await reopen(code, owner.secret);
+		const welcome = await back.hello("owner again", 2, PROTOCOL_VERSION, true);
+
+		expect(encodeCode(welcome.lobby)).toBe(code);
+		expect(welcome.owner).toBe(owner.id);
+		expect(welcome.self).toBe(owner.id);
+		expect(welcome.held).toBe(true);
+		expect(welcome.data.size).toBe(0);
+		expect(welcome.members.map((entry) => entry.name)).toEqual(["owner again"]);
+
+		const meta = (await storedIn(stub)).get("meta") as StoredMeta;
+
+		expect(meta.owner).toBe(owner.id.toString());
+		expect(meta.heldUntil).toBeUndefined();
+
+		const { member, welcome: joined } = await join(code, "guest");
+
+		expect(joined.owner).toBe(owner.id);
+		expect(await back.next(FrameType.MemberJoined)).toMatchObject({ member: member.id });
+	});
+
+	it("is held again each time its owner leaves", async () => {
+		const { owner, code, stub } = await createHeldLobby();
+
+		owner.socket.close(1000);
+		await settle();
+
+		const back = await reopen(code, owner.secret);
+
+		await back.hello("owner", 2);
+		back.socket.close(1000);
+		await settle();
+		expect(((await storedIn(stub)).get("meta") as StoredMeta).heldUntil).toBeGreaterThan(Date.now());
+		expect(encodeCode((await (await reopen(code, owner.secret)).hello("owner", 2)).lobby)).toBe(code);
+	});
+
+	it("is not reopened by another secret, and stays held for its own", async () => {
+		const { owner, code } = await createHeldLobby();
+
+		owner.socket.close(1000);
+		await settle();
+
+		const stranger = await connect(`/lobby/reopen/${code}`);
+
+		await expect(stranger.hello("stranger", 2)).rejects.toThrow();
+		expect(stranger.frames).toContainEqual(closedWith(CloseReason.NotHeld));
+
+		const earlier = await reopen(code, owner.secret);
+
+		await expect(earlier.hello("owner", 2, HOLD_PROTOCOL_VERSION - 1)).rejects.toThrow();
+		expect(earlier.frames).toContainEqual(closedWith(CloseReason.NotHeld));
+
+		expect((await (await reopen(code, owner.secret)).hello("owner", 2)).owner).toBe(owner.id);
+	});
+
+	it("answers a reopen of what is not held over the socket", async () => {
+		const unknown = await connect("/lobby/reopen/00000000");
+
+		await unknown.untilClosed();
+		expect(unknown.frames).toContainEqual(closedWith(CloseReason.NotHeld));
+		expect((await storedIn(env.LOBBY.getByName("00000000"))).size).toBe(0);
+
+		const plain = await createLobby();
+		const notHeld = await reopen(plain.code, plain.owner.secret);
+
+		await notHeld.untilClosed();
+		expect(notHeld.frames).toContainEqual(closedWith(CloseReason.NotHeld));
+
+		const held = await createHeldLobby();
+		const ownerIn = await reopen(held.code, held.owner.secret);
+
+		await ownerIn.untilClosed();
+		expect(ownerIn.frames).toContainEqual(closedWith(CloseReason.NotHeld));
+		expect((await request("/lobby/reopen/NOTACODE!")).status).toBe(400);
+	});
+
+	it("gives the code to the first of two that reopen it", async () => {
+		const { owner, code } = await createHeldLobby();
+
+		owner.socket.close(1000);
+		await settle();
+
+		const first = await reopen(code, owner.secret);
+		const second = await reopen(code, owner.secret);
+
+		expect((await first.hello("first", 2)).owner).toBe(owner.id);
+		await expect(second.hello("second", 2)).rejects.toThrow();
+		expect(second.frames).toContainEqual(closedWith(CloseReason.NotHeld));
+	});
+
+	it("keeps its hold when a reopen never says hello", async () => {
+		const { owner, code, stub } = await createHeldLobby();
+
+		owner.socket.close(1000);
+		await settle();
+
+		const silent = await connect(`/lobby/reopen/${code}`);
+
+		await runInDurableObject(stub, (_instance: Lobby, state) => {
+			for (const socket of state.getWebSockets()) {
+				const attachment = socket.deserializeAttachment();
+
+				socket.serializeAttachment({ ...attachment, accepted: Date.now() - HELLO_TIMEOUT_MS - 1 });
+			}
+		});
+		expect(await runDurableObjectAlarm(stub)).toBe(true);
+		await silent.untilClosed();
+		expect(silent.frames).toContainEqual(closedWith(CloseReason.NoHello));
+
+		// The alarm now waits for the hold's end.
+		const { alarm, meta } = await runInDurableObject(stub, async (_instance: Lobby, state) => ({
+			alarm: await state.storage.getAlarm(),
+			meta: await state.storage.get<StoredMeta>("meta"),
+		}));
+
+		expect(alarm).toBe(meta?.heldUntil);
+		expect((await (await reopen(code, owner.secret)).hello("owner", 2)).owner).toBe(owner.id);
+	});
+
+	it("is gone when its hold runs out", async () => {
+		const { owner, code, stub } = await createHeldLobby();
+
+		owner.socket.close(1000);
+		await settle();
+
+		// The hold is aged past its end in place of a 30 day wait, in storage
+		// and in the object's own copy.
+		await runInDurableObject(stub, async (instance: Lobby, state) => {
+			const meta = (await state.storage.get<StoredMeta>("meta"))!;
+
+			meta.heldUntil = Date.now() - 1;
+			await state.storage.put("meta", meta);
+			(instance as unknown as { meta: StoredMeta }).meta.heldUntil = meta.heldUntil;
+		});
+		expect(await runDurableObjectAlarm(stub)).toBe(true);
+		expect((await storedIn(stub)).size).toBe(0);
+		expect((await request(`/lobby/${code}`)).status).toBe(404);
+
+		const late = await reopen(code, owner.secret);
+
+		await late.untilClosed();
+		expect(late.frames).toContainEqual(closedWith(CloseReason.NotHeld));
+	});
+
+	it("stays held when its owner leaves after it left memory", async () => {
+		const { owner, code, stub } = await createHeldLobby();
+
+		owner.setLobbyData("k", "v");
+		await owner.next(FrameType.LobbyData);
+		await evictDurableObject(stub);
+		owner.socket.close(1000);
+		await settle();
+
+		const stored = await storedIn(stub);
+
+		expect([...stored.keys()]).toEqual(["meta"]);
+		expect((stored.get("meta") as StoredMeta).owner).toBeUndefined();
+
+		await evictDurableObject(stub);
+		expect((await (await reopen(code, owner.secret)).hello("owner", 2)).owner).toBe(owner.id);
+	});
+});
 
 describe("a lobby that left memory", () => {
 	it("carries on with its members, its owner, and its data", async () => {

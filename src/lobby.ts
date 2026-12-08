@@ -1,6 +1,7 @@
 // One lobby: its members' WebSockets, its owner, and its data. The object
 // forwards a member's peer frames to the member they name and tells every
-// member what changes. It lives while its owner's connection does.
+// member what changes. It lives while its owner's connection does, and a
+// held lobby keeps its code for its holder past that.
 //
 // The object can leave memory between events while its sockets stay open, so
 // everything it needs to carry on is in storage or a socket's attachment, and
@@ -14,6 +15,8 @@ import {
 	ErrorCode,
 	FrameType,
 	HELLO_TIMEOUT_MS,
+	HOLD_MS,
+	HOLD_PROTOCOL_VERSION,
 	MAX_CONTROL_FRAMES_PER_SECOND,
 	MAX_FRAME_BYTES,
 	MAX_KEYS,
@@ -56,18 +59,26 @@ export type RelayEnv = Env & {
 
 // What storage holds of the lobby itself. It is absent until a create, and
 // `owner` is absent until the creator's hello.
+//
+// A held lobby names its `holder`, the hash of its owner's hello secret as
+// hex. When its owner leaves, the meta stays with no `owner` and with
+// `heldUntil`, the time the code goes back to the draw.
 interface Meta {
 	code: string;
 	owner?: string;
 	memberCap: number;
 	dataCenter: string;
+	holder?: string;
+	heldUntil?: number;
 }
 
 // What a socket carries across hibernation. `id`, `name`, and `version` are
-// absent until its hello.
+// absent until its hello. `reopen` marks a socket that came for a held
+// lobby's code, which its hello has yet to prove it holds.
 interface Attachment {
 	accepted: number;
 	creator: boolean;
+	reopen?: boolean;
 	id?: string;
 	name?: string;
 	version?: number;
@@ -104,6 +115,10 @@ function dataKey(scope: string, key: string): string {
 
 function turnKey(member: bigint): string {
 	return `${TURN_PREFIX}${member}`;
+}
+
+function hexOf(digest: ArrayBuffer): string {
+	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 export class Lobby extends DurableObject<RelayEnv> {
@@ -179,11 +194,13 @@ export class Lobby extends DurableObject<RelayEnv> {
 		});
 	}
 
-	// The Worker reaches the object at /create/<code> or /join/<code>, each a
-	// WebSocket upgrade it has already checked.
+	// The Worker reaches the object at /create/<code>, /join/<code> or
+	// /reopen/<code>, each a WebSocket upgrade it has already checked.
 	async fetch(request: Request): Promise<Response> {
 		const [, verb, code] = new URL(request.url).pathname.split("/");
 
+		// A held lobby whose owner is away still has its meta, so its code is
+		// taken and the Worker draws another.
 		if (verb === "create") {
 			if (this.meta) {
 				return new Response("the code is taken", { status: 409 });
@@ -192,7 +209,21 @@ export class Lobby extends DurableObject<RelayEnv> {
 			this.meta = { code, memberCap: MAX_MEMBERS, dataCenter: "" };
 			this.ctx.storage.put(META_KEY, this.meta);
 
-			return this.accept(true);
+			return this.accept({ creator: true });
+		}
+
+		const away = this.meta?.holder !== undefined && this.meta.owner === undefined;
+
+		if (verb === "reopen") {
+			if (!away) {
+				return this.turnAway(CloseReason.NotHeld, "the relay holds no such lobby");
+			}
+
+			return this.accept({ creator: false, reopen: true });
+		}
+
+		if (away) {
+			return this.turnAway(CloseReason.OwnerAway, "the lobby's owner is away");
 		}
 
 		if (!this.meta?.owner) {
@@ -203,19 +234,37 @@ export class Lobby extends DurableObject<RelayEnv> {
 			return new Response("the lobby is full", { status: 409 });
 		}
 
-		return this.accept(false);
+		return this.accept({ creator: false });
 	}
 
-	private async accept(creator: boolean): Promise<Response> {
+	// The hello's deadline is the alarm's, unless the alarm already comes
+	// sooner. A held lobby's alarm waits for the hold's end, which is later.
+	private async accept(role: Pick<Attachment, "creator" | "reopen">): Promise<Response> {
 		const pair = new WebSocketPair();
-		const attachment: Attachment = { accepted: Date.now(), creator };
+		const attachment: Attachment = { accepted: Date.now(), ...role };
+		const deadline = attachment.accepted + HELLO_TIMEOUT_MS;
 
 		this.ctx.acceptWebSocket(pair[1]);
 		pair[1].serializeAttachment(attachment);
 
-		if ((await this.ctx.storage.getAlarm()) === null) {
-			await this.ctx.storage.setAlarm(attachment.accepted + HELLO_TIMEOUT_MS);
+		const alarm = await this.ctx.storage.getAlarm();
+
+		if (alarm === null || alarm > deadline) {
+			await this.ctx.storage.setAlarm(deadline);
 		}
+
+		return new Response(null, { status: 101, webSocket: pair[0] });
+	}
+
+	// Answers an upgrade with the reason it is refused, over the socket, where
+	// a client can tell it from a failed connection. The socket is no member's
+	// and the object keeps nothing of it.
+	private turnAway(reason: CloseReason, text: string): Response {
+		const pair = new WebSocketPair();
+
+		pair[1].accept();
+		pair[1].send(encodeClosed(reason, text));
+		pair[1].close(WEBSOCKET_POLICY_VIOLATION, text);
 
 		return new Response(null, { status: 101, webSocket: pair[0] });
 	}
@@ -325,14 +374,32 @@ export class Lobby extends DurableObject<RelayEnv> {
 		const digest = await crypto.subtle.digest("SHA-256", hello.secret);
 		const id = new DataView(digest).getBigUint64(0, true);
 
+		const holds = hello.version >= HOLD_PROTOCOL_VERSION;
+
+		// A reopen is the holder's only when the lobby still waits for its
+		// owner and the secret is the one that held it. It is answered ahead
+		// of every other refusal, so a reopen is told one thing when it fails.
+		if (attachment.reopen && (meta.owner !== undefined || !holds || hexOf(digest) !== meta.holder)) {
+			await this.refuse(socket, CloseReason.NotHeld, "the relay holds no such lobby");
+			return;
+		}
+
 		if (this.members.has(id)) {
 			await this.refuse(socket, CloseReason.AlreadyPresent, "the lobby already holds this id");
 			return;
 		}
 
-		if (attachment.creator) {
+		// The owner is named before the data center is read, so a second
+		// reopen that says hello meanwhile finds the lobby taken.
+		if (attachment.creator || attachment.reopen) {
 			meta.owner = id.toString();
 			meta.memberCap = Math.min(MAX_MEMBERS, Math.max(MIN_MEMBERS, hello.memberCap));
+
+			if (attachment.creator && holds && hello.hold) {
+				meta.holder = hexOf(digest);
+			}
+
+			delete meta.heldUntil;
 			meta.dataCenter = await this.readDataCenter();
 			this.ctx.storage.put(META_KEY, meta);
 		} else if (this.members.size >= meta.memberCap) {
@@ -369,6 +436,7 @@ export class Lobby extends DurableObject<RelayEnv> {
 				dataCenter: meta.dataCenter,
 				members,
 				data: this.lobbyData,
+				held: meta.holder !== undefined,
 			}),
 		);
 	}
@@ -674,7 +742,11 @@ export class Lobby extends DurableObject<RelayEnv> {
 		}
 
 		if (attachment.id === this.meta.owner) {
-			await this.closeLobby(CloseReason.OwnerLeft, "the owner left");
+			if (this.meta.holder !== undefined) {
+				await this.holdLobby(this.meta.code, this.meta.holder);
+			} else {
+				await this.closeLobby(CloseReason.OwnerLeft, "the owner left");
+			}
 
 			return;
 		}
@@ -716,10 +788,57 @@ export class Lobby extends DurableObject<RelayEnv> {
 		await this.ctx.storage.deleteAll();
 	}
 
-	// Closes the sockets whose hello is overdue, and comes back for the next.
+	// A held lobby's owner is gone: the lobby closes for everyone in it and
+	// keeps nothing but its code and its holder, until the holder reopens it
+	// or the hold runs out.
+	private async holdLobby(code: string, holder: string): Promise<void> {
+		const stored = await this.ctx.storage.list<unknown>();
+		const held: Meta = {
+			code,
+			memberCap: MAX_MEMBERS,
+			dataCenter: "",
+			holder,
+			heldUntil: Date.now() + HOLD_MS,
+		};
+
+		this.ctx.storage.put(META_KEY, held);
+
+		for (const [key, value] of stored) {
+			if (key === META_KEY) {
+				continue;
+			}
+
+			if (key.startsWith(TURN_PREFIX)) {
+				this.revoke((value as TurnGrant).username);
+			}
+
+			this.ctx.storage.delete(key);
+		}
+
+		// Cleared first, so the sockets closed below settle nothing more.
+		this.meta = undefined;
+		this.members.clear();
+
+		for (const socket of this.ctx.getWebSockets()) {
+			await this.refuse(socket, CloseReason.OwnerLeft, "the owner left");
+		}
+
+		this.lobbyData.clear();
+		this.memberData.clear();
+		this.failedMints.clear();
+		this.mints = 0;
+		this.refusedBy.clear();
+		this.meta = held;
+
+		await this.ctx.storage.setAlarm(held.heldUntil!);
+	}
+
+	// Closes the sockets whose hello is overdue, ends a hold that has run
+	// out, and comes back for whichever of the two is next.
 	async alarm(): Promise<void> {
 		const now = Date.now();
 		let next = Infinity;
+		let waiting = 0;
 
 		for (const socket of this.ctx.getWebSockets()) {
 			const attachment = socket.deserializeAttachment() as Attachment;
@@ -734,6 +853,22 @@ export class Lobby extends DurableObject<RelayEnv> {
 				await this.refuse(socket, CloseReason.NoHello, "no hello arrived in time");
 			} else {
 				next = Math.min(next, deadline);
+				waiting++;
+			}
+		}
+
+		const heldUntil = this.meta?.owner === undefined ? this.meta?.heldUntil : undefined;
+
+		if (heldUntil !== undefined) {
+			// A socket that came to reopen the lobby may yet prove it holds
+			// it, so the hold outlasts the hello it waits for.
+			if (heldUntil > now) {
+				next = Math.min(next, heldUntil);
+			} else if (waiting === 0) {
+				this.meta = undefined;
+				await this.ctx.storage.deleteAll();
+
+				return;
 			}
 		}
 

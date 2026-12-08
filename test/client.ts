@@ -76,9 +76,9 @@ export class Member {
 		}
 	}
 
-	async hello(name: string, memberCap = 0, version = PROTOCOL_VERSION): Promise<Welcome> {
+	async hello(name: string, memberCap = 0, version = PROTOCOL_VERSION, hold = false): Promise<Welcome> {
 		this.id = await idOf(this.secret);
-		this.socket.send(encodeHello({ version, secret: this.secret, memberCap, name }));
+		this.socket.send(encodeHello({ version, secret: this.secret, memberCap, name, hold }));
 
 		return this.next(FrameType.Welcome);
 	}
@@ -117,6 +117,25 @@ export async function createLobby(memberCap = 6, version = PROTOCOL_VERSION) {
 	const code = encodeCode(welcome.lobby);
 
 	return { owner, welcome, code, stub: env.LOBBY.getByName(code) };
+}
+
+// A held lobby with its owner in it.
+export async function createHeldLobby(version = PROTOCOL_VERSION) {
+	const owner = await connect("/lobby/new");
+	const welcome = await owner.hello("owner", 2, version, true);
+	const code = encodeCode(welcome.lobby);
+
+	return { owner, welcome, code, stub: env.LOBBY.getByName(code) };
+}
+
+// A connection that came for a held lobby's code, under the secret given. Its
+// hello is still to be said.
+export async function reopen(code: string, secret: Uint8Array): Promise<Member> {
+	const member = await connect(`/lobby/reopen/${code}`);
+
+	(member.secret as Uint8Array).set(secret);
+
+	return member;
 }
 
 export async function join(code: string, name: string, version = PROTOCOL_VERSION) {
