@@ -4,9 +4,25 @@ This is the contract between a member and the relay. A client is written against
 
 ## Lobbies and codes
 
-A lobby is a group of members with one owner, the member that created it. It carries key-value data its owner writes and key-value data each member writes for itself. A lobby lives while its owner's connection does.
+A lobby is a group of members with one owner, the member that created it. It carries key-value data its owner writes and key-value data each member writes for itself. A lobby lives while its owner's connection does. A held lobby keeps its code past that, and nothing else.
 
 A lobby's id is a 40-bit value. Its code is that value as 8 characters of Crockford base32, most significant first, in the alphabet `0123456789ABCDEFGHJKMNPQRSTVWXYZ`. A code is read without regard to case, with `O` as `0` and `I` and `L` as `1`.
+
+## Held lobbies
+
+An owner can ask the relay to hold its lobby's code, so that it opens a lobby under the same code another day. It asks in the `hello` that creates the lobby, and `welcome` tells every member whether the lobby is held.
+
+- **The holder** is the secret the owner presented in that `hello`. The relay keeps its SHA-256 and nothing else of it.
+
+- **When the owner leaves**, a held lobby closes for its members as any lobby does, and its data, its members' data and its TURN credentials are gone. Its code stays the holder's for 30 days from that moment.
+
+- **While the owner is away**, the code is no open lobby. A join is closed with `owner_away`, which tells a member to try again later where a `404` tells it the code is wrong. The relay never draws a held code for another lobby.
+
+- **The holder reopens the lobby** with `GET /lobby/reopen/<code>` and a `hello` under the same secret. It is the owner again, of an empty lobby under the same code, with its count of TURN mints started over, and the hold no longer runs out while it is in. A hold is renewed this way: each time the owner leaves, the 30 days start again.
+
+- **A hold that runs out** frees the code. A reopen after that is closed with `not_held`, and the holder creates a new lobby, which has a new code.
+
+A client cannot choose a code. A code is only ever drawn by the relay.
 
 ## Connecting
 
@@ -14,16 +30,22 @@ A member holds one WebSocket to its lobby. Every frame is a binary message.
 
 - `GET /lobby/new` with a WebSocket upgrade creates a lobby. The relay draws the code, which the member learns from `welcome`.
 - `GET /lobby/<code>` with a WebSocket upgrade joins one.
+- `GET /lobby/reopen/<code>` with a WebSocket upgrade reopens a held lobby for its holder. It counts as a create toward the limit on creates.
 
-A join is refused before the upgrade with an HTTP status:
+A request is refused before the upgrade with an HTTP status:
 
 - `400`: the code is not 8 characters of the alphabet
-- `404`: no open lobby holds the code
+- `404`: no open lobby holds the code, in a join
 - `409`: the lobby is full
 - `426`: the request is not a WebSocket upgrade
 - `429`: too many creates or joins from this address
 
-`GET /health` answers `200` with `{"protocol_version": 2}`, the newest version the relay speaks.
+Two refusals are made after the upgrade, with a `closed` frame, so that a client can tell them from a connection that failed:
+
+- A join of a held lobby whose owner is away is accepted and closed at once with `owner_away`.
+- A reopen of a code the relay holds no lobby under, or one whose owner is in, is accepted and closed at once with `not_held`. A reopen of a held lobby is closed with `not_held` after its `hello`, when the secret is not the holder's or the version is below 3.
+
+`GET /health` answers `200` with `{"protocol_version": 3}`, the newest version the relay speaks.
 
 The member's first frame is `hello`. The relay answers `welcome`, and from then on the member is in the lobby. A connection that sends no `hello` within 10 seconds is closed. A lobby cannot be joined until its owner's `hello` has landed.
 
@@ -31,10 +53,11 @@ The relay answers WebSocket protocol pings. A member sends one at least every 30
 
 ## Versions
 
-A member names its protocol version in `hello`. The relay speaks versions 1 and 2, and closes any other with `bad_version`. `welcome` carries the version the member named, and the relay holds the member to that version for the life of its connection. Members of both versions share a lobby.
+A member names its protocol version in `hello`. The relay speaks versions 1 to 3, and closes any other with `bad_version`. `welcome` carries the version the member named, and the relay holds the member to that version for the life of its connection. Members of every version share a lobby.
 
 - Version 1: every frame in this document but `turn_request` and `turn_servers`. A `turn_request` from a version 1 member closes it with `malformed`, as any unknown type does.
 - Version 2: adds `turn_request`, `turn_servers`, and the `error` code `turn_unavailable`.
+- Version 3: adds held lobbies. `hello` and `welcome` each end with a byte of flags, and a member of this version can hold a lobby and reopen one. An earlier member sends and receives the two frames as before. It can join a held lobby, where it is not told the lobby is held, and it meets `owner_away` as a `closed` frame like any other.
 
 ## Identity
 
@@ -55,14 +78,16 @@ All integers are little-endian. A frame is one type byte and then its fields in 
 
 | Type | Name | Fields |
 | --- | --- | --- |
-| `0x01` | `hello` | `u16` protocol version, 32 bytes secret, `u8` member cap, `str8` name |
+| `0x01` | `hello` | `u16` protocol version, 32 bytes secret, `u8` member cap, `str8` name, `u8` flags (version 3) |
 | `0x02` | `set_lobby_data` | `str8` key, `str16` value |
 | `0x03` | `set_member_data` | `str8` key, `str16` value |
 | `0x04` | `turn_request` | none (version 2) |
 | `0x10` | `reliable` | `u64` member, `bytes` payload |
 | `0x11` | `unreliable` | `u64` member, `bytes` payload |
 
-- `hello`: the member cap counts in a create and is ignored in a join. It is held to between 2 and 16.
+- `hello`: the member cap counts in a create and a reopen and is ignored in a join. It is held to between 2 and 16.
+
+	The flags are one bit, `0x01`, `hold`: the lobby this `hello` creates is to be held. It counts in a create and is ignored in a join and in a reopen, where the lobby is held already. A `hello` that sets any other bit is closed with `malformed`. A version 3 `hello` that ends at its name is read as one with no flag set.
 
 - `set_lobby_data`: the owner's alone. From any other member it is answered with `error` `not_owner`. An empty value removes the key.
 
@@ -83,7 +108,7 @@ All integers are little-endian. A frame is one type byte and then its fields in 
 
 | Type | Name | Fields |
 | --- | --- | --- |
-| `0x81` | `welcome` | `u16` protocol version, `u64` own id, `u64` lobby id, `u64` owner id, `u8` member cap, `str8` data center, member list, data list |
+| `0x81` | `welcome` | `u16` protocol version, `u64` own id, `u64` lobby id, `u64` owner id, `u8` member cap, `str8` data center, member list, data list, `u8` flags (version 3) |
 | `0x82` | `member_joined` | `u64` member, `str8` name |
 | `0x83` | `member_left` | `u64` member |
 | `0x84` | `lobby_data` | `str8` key, `str16` value |
@@ -100,7 +125,7 @@ All integers are little-endian. A frame is one type byte and then its fields in 
 
 - A server list is a `u8` count, then for each server its `u8` kind, its `str8` host, its `u16` port, its `str8` username, and its `str16` credential.
 
-- `welcome`: the lobby as it stands. The data center is the code of the Cloudflare location the lobby runs in, empty where the relay could not read it.
+- `welcome`: the lobby as it stands. The data center is the code of the Cloudflare location the lobby runs in, empty where the relay could not read it. The flags are one bit, `0x01`, `held`: the lobby is a held one. A client ignores a bit it does not know.
 
 - `member_joined`, `member_left`, `lobby_data`, `member_data`: a change since `welcome`, sent to every member but the one that caused it. The exceptions are the two data frames, which the writer receives too, as its confirmation.
 
@@ -127,6 +152,8 @@ All integers are little-endian. A frame is one type byte and then its fields in 
 | 5 | `malformed` | A frame did not parse, or came before `hello` |
 | 6 | `rate` | Too many control frames |
 | 7 | `full` | The lobby filled between the upgrade and the `hello` |
+| 8 | `owner_away` | The lobby is held and its owner is not in it, so there is nothing to join yet |
+| 9 | `not_held` | The reopen is of a code the relay does not hold for this secret |
 
 `error` codes:
 
@@ -174,7 +201,8 @@ The relay forwards frames between two members in the order it received them. A W
 | TURN mints by every lobby in one UTC day | 500, unless the relay's operator sets another figure |
 | TURN credential lifetime | 1 hour |
 | Servers in a server list | 255 |
-| Creates from an address | 10 a minute |
+| A held lobby's code, after its owner leaves | 30 days |
+| Creates and reopens from an address | 10 a minute |
 | Joins from an address | 30 a minute |
 
 A frame past a size limit closes the connection with `malformed`.

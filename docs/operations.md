@@ -83,6 +83,14 @@ The protocol's limits are listed in [protocol.md](protocol.md) and are constants
 
 There is no client key. A key shipped in a client is not a secret, so it would keep no one out.
 
+## Held lobbies
+
+A held lobby whose owner is away costs one stored record, its code and the hash of its holder's secret, and one alarm, which deletes the record when the hold runs out. It holds no connection and bills no duration. The hold lasts 30 days from the owner's leaving, `HOLD_MS` in `src/protocol.ts`.
+
+A hold is made only by a create and renewed only by a reopen, and both count toward the limit on creates, so an address makes at most 10 a minute. Nothing else bounds how many codes are held at once. Each held code is one fewer for the draw, out of 2^40, and a create that draws a held code draws again.
+
+MikanXR's editor is the client that holds lobbies, one for each Remote Spout source set to keep its invitation open.
+
 ## Cost
 
 Durable Objects bill requests and duration. An incoming WebSocket message counts as one twentieth of a request, and an outgoing one is free.

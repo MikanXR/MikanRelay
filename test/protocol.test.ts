@@ -4,8 +4,11 @@ import { decodeCode, encodeCode, normalizeCode, randomCode } from "../src/code";
 import {
 	CloseReason,
 	FrameType,
+	HELLO_FLAG_HOLD,
+	HOLD_PROTOCOL_VERSION,
 	MAX_VALUE_BYTES,
 	MalformedFrame,
+	WELCOME_FLAG_HELD,
 	decodeDataWrite,
 	decodeHello,
 	decodeRelayFrame,
@@ -51,9 +54,53 @@ describe("lobby codes", () => {
 describe("frames", () => {
 	it("round trip a hello", () => {
 		const secret = crypto.getRandomValues(new Uint8Array(32));
-		const hello = decodeHello(encodeHello({ version: 1, secret, memberCap: 6, name: "Jasper ジャスパー" }));
+		const sent = { version: 1, secret, memberCap: 6, name: "Jasper ジャスパー", hold: false };
 
-		expect(hello).toEqual({ version: 1, secret, memberCap: 6, name: "Jasper ジャスパー" });
+		expect(decodeHello(encodeHello(sent))).toEqual(sent);
+	});
+
+	it("round trip a hello that holds its lobby", () => {
+		const secret = crypto.getRandomValues(new Uint8Array(32));
+
+		for (const hold of [false, true]) {
+			const sent = { version: HOLD_PROTOCOL_VERSION, secret, memberCap: 2, name: "editor", hold };
+			const frame = encodeHello(sent);
+
+			expect(frame.at(-1)).toBe(hold ? HELLO_FLAG_HOLD : 0);
+			expect(decodeHello(frame)).toEqual(sent);
+		}
+	});
+
+	it("leave an earlier hello as it was", () => {
+		const secret = new Uint8Array(32);
+		const earlier = encodeHello({ version: 2, secret, memberCap: 2, name: "n", hold: true });
+		const later = encodeHello({ version: HOLD_PROTOCOL_VERSION, secret, memberCap: 2, name: "n", hold: true });
+
+		// No flags below the version that knows them, so the hold is not sent.
+		expect(later).toHaveLength(earlier.length + 1);
+		expect(decodeHello(earlier).hold).toBe(false);
+		expect(() => decodeHello(Uint8Array.of(...earlier, HELLO_FLAG_HOLD))).toThrow(MalformedFrame);
+	});
+
+	it("read a later version's hello in an earlier shape, for its version to be refused", () => {
+		const frame = encodeHello({ version: 2, secret: new Uint8Array(32), memberCap: 2, name: "n", hold: false });
+
+		new DataView(frame.buffer).setUint16(1, 99, true);
+		expect(decodeHello(frame)).toMatchObject({ version: 99, hold: false });
+	});
+
+	it("refuse a hello that sets a flag it does not know", () => {
+		const frame = encodeHello({
+			version: HOLD_PROTOCOL_VERSION,
+			secret: new Uint8Array(32),
+			memberCap: 2,
+			name: "n",
+			hold: true,
+		});
+
+		frame[frame.length - 1] = HELLO_FLAG_HOLD | 0x02;
+		expect(() => decodeHello(frame)).toThrow(MalformedFrame);
+		expect(() => decodeHello(Uint8Array.of(...frame.subarray(0, frame.length - 1), 0, 0))).toThrow(MalformedFrame);
 	});
 
 	it("round trip a welcome", () => {
@@ -69,9 +116,26 @@ describe("frames", () => {
 				{ id: 2n, name: "", data: new Map<string, string>() },
 			],
 			data: new Map([["connect", "relay:18446744073709551615 47620"]]),
+			held: false,
 		};
 
 		expect(decodeRelayFrame(encodeWelcome(welcome))).toEqual({ type: FrameType.Welcome, ...welcome });
+
+		// A held lobby is told from HOLD_PROTOCOL_VERSION on, in one byte at
+		// the end. An earlier member's welcome is the same frame as before.
+		const earlier = encodeWelcome({ ...welcome, held: true });
+		const later = encodeWelcome({ ...welcome, version: HOLD_PROTOCOL_VERSION, held: true });
+
+		expect(earlier).toEqual(encodeWelcome(welcome));
+		expect(later).toHaveLength(earlier.length + 1);
+		expect(later.at(-1)).toBe(WELCOME_FLAG_HELD);
+		expect(decodeRelayFrame(later)).toEqual({
+			type: FrameType.Welcome,
+			...welcome,
+			version: HOLD_PROTOCOL_VERSION,
+			held: true,
+		});
+		expect(() => decodeRelayFrame(later.subarray(0, later.length - 1))).toThrow(MalformedFrame);
 	});
 
 	it("round trip the small frames", () => {
@@ -94,12 +158,14 @@ describe("frames", () => {
 	});
 
 	it("refuse a frame that ends early, runs long, or passes a limit", () => {
-		const hello = encodeHello({ version: 1, secret: new Uint8Array(32), memberCap: 2, name: "n" });
+		const hello = encodeHello({ version: 1, secret: new Uint8Array(32), memberCap: 2, name: "n", hold: false });
 
 		expect(() => decodeHello(hello.subarray(0, hello.length - 1))).toThrow(MalformedFrame);
 		expect(() => decodeHello(Uint8Array.of(...hello, 0))).toThrow(MalformedFrame);
 		expect(() =>
-			decodeHello(encodeHello({ version: 1, secret: new Uint8Array(32), memberCap: 2, name: "n".repeat(64) })),
+			decodeHello(
+				encodeHello({ version: 1, secret: new Uint8Array(32), memberCap: 2, name: "n".repeat(64), hold: false }),
+			),
 		).toThrow(MalformedFrame);
 		expect(() =>
 			decodeDataWrite(encodeDataWrite(FrameType.SetLobbyData, "k", "v".repeat(MAX_VALUE_BYTES + 1))),
