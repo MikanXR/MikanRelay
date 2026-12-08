@@ -112,6 +112,10 @@ export class Lobby extends DurableObject<RelayEnv> {
 	private lobbyData = new Map<string, string>();
 	private memberData = new Map<bigint, Map<string, string>>();
 	private budgets = new WeakMap<WebSocket, ControlBudget>();
+
+	// The sockets whose leaving has been settled, so one that is refused and
+	// then raises its own close is settled once.
+	private settled = new WeakSet<WebSocket>();
 	private minting = new Map<bigint, Promise<TurnServer[] | undefined>>();
 
 	// How many mints have succeeded over the lobby's life, and the budgets
@@ -644,9 +648,11 @@ export class Lobby extends DurableObject<RelayEnv> {
 	private async departed(socket: WebSocket): Promise<void> {
 		const attachment = socket.deserializeAttachment() as Attachment | null;
 
-		if (!attachment || !this.meta) {
+		if (!attachment || !this.meta || this.settled.has(socket)) {
 			return;
 		}
+
+		this.settled.add(socket);
 
 		if (!attachment.id) {
 			if (attachment.creator) {
@@ -656,9 +662,14 @@ export class Lobby extends DurableObject<RelayEnv> {
 			return;
 		}
 
+		// The member is the one the attachment names. A socket whose close
+		// woke the object is missing from the list the members were rebuilt
+		// from, so the map may not hold it. Another socket under the id is
+		// another connection's, and this one's leaving settles nothing.
 		const id = BigInt(attachment.id);
+		const seated = this.members.get(id);
 
-		if (this.members.get(id) !== socket) {
+		if (seated !== undefined && seated !== socket) {
 			return;
 		}
 

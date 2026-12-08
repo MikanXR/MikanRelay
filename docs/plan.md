@@ -13,7 +13,6 @@ Protecting a public relay. The service is open, its identities are free to mint,
 - [ ] A peer frame budget per member: a cap on messages a second and on bytes a second, sized to a real session with headroom, closing a member past it. Peer frames have no limit today, so two scripted members can spend the free plan's daily allowance in minutes.
 - [ ] A lobby that ends on its own: an idle timeout, or a cap on the messages a lobby forwards over its life, so an abandoned or scripted lobby does not run all day.
 - [ ] A switch that refuses new lobbies and leaves the open ones running, set as a Worker variable.
-- [ ] A departure that wakes a hibernated lobby is not settled: the closing socket is missing from the list the constructor rebuilds members from, so no `member_left` is sent, and an owner's close would not end the lobby or clear its stored member data. A member's TURN grant is still revoked, by the sweep the lobby runs when it starts. Seen in the test runtime only. Settle departures from the socket's attachment id.
 
 ## Later
 

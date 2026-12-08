@@ -371,6 +371,16 @@ describe("the owner's leave", () => {
 	});
 });
 
+// What storage holds of a lobby, by key.
+function storedIn(stub: DurableObjectStub) {
+	return runInDurableObject(stub, async (_instance: Lobby, state) => await state.storage.list<unknown>());
+}
+
+// The frame a refused connection was told why with.
+function closedWith(reason: CloseReason) {
+	return expect.objectContaining({ type: FrameType.Closed, reason });
+}
+
 describe("a lobby that left memory", () => {
 	it("carries on with its members, its owner, and its data", async () => {
 		const { owner, code, stub } = await createLobby();
@@ -396,5 +406,32 @@ describe("a lobby that left memory", () => {
 
 		member.setLobbyData("connect", "mine");
 		expect(await member.next(FrameType.Error)).toMatchObject({ code: ErrorCode.NotOwner });
+	});
+
+	it("tells the rest when a member's leaving wakes it", async () => {
+		const { owner, code, stub } = await createLobby();
+		const { member } = await join(code, "guest");
+
+		member.setMemberData("peer_port", "7");
+		await owner.next(FrameType.MemberData);
+		await evictDurableObject(stub);
+		member.socket.close(1000);
+		expect(await owner.next(FrameType.MemberLeft)).toMatchObject({ member: member.id });
+		expect([...(await storedIn(stub)).keys()]).toEqual(["meta"]);
+		expect((await join(code, "late")).welcome.members).toHaveLength(2);
+	});
+
+	it("ends when its owner's leaving wakes it, and leaves nothing in storage", async () => {
+		const { owner, code, stub } = await createLobby();
+		const { member } = await join(code, "guest");
+
+		owner.setLobbyData("k", "v");
+		await member.next(FrameType.LobbyData);
+		await evictDurableObject(stub);
+		owner.socket.close(1000);
+		await member.untilClosed();
+		expect(member.frames).toContainEqual(closedWith(CloseReason.OwnerLeft));
+		expect((await request(`/lobby/${code}`)).status).toBe(404);
+		expect((await storedIn(stub)).size).toBe(0);
 	});
 });
