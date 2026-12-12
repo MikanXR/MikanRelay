@@ -81,7 +81,7 @@ The bucket has no public address and no S3 credentials. Only the Worker reaches 
 
 - **Deletes.** The lobby's object deletes a member's objects when the member leaves, and every object when the owner leaves, whether the lobby is held or not. A delete that fails is logged and not tried again. When a hold runs out, whatever is left under the code is listed and deleted.
 
-- **The lifecycle rule.** It expires an object one day after its put, which removes what a failed delete left. It also bounds a session: in a lobby open longer than a day, a `GET` of an older object answers `404`, and the object counts toward the quotas until its uploader deletes it or leaves. Cloudflare removes an expired object within about a day of its expiry. That the rule takes a 1 day expiry and that it removes an orphan were not observed.
+- **The lifecycle rule.** It expires an object one day after its put, which removes what a failed delete left. It also bounds a session: in a lobby open longer than a day, a `GET` of an older object answers `404`, and the object counts toward the quotas until its uploader deletes it or leaves. Cloudflare removes an expired object within about a day of its expiry. The rule was accepted with a 1 day expiry. That it removes an orphan was not observed.
 
 - **Limits.** The file cap of 90 MiB sits under the 100 MB a request body may hold on a zone of the Free or Pro plan, which is the limit that applies to `relay.mikanxr.org`. The limit on the Worker's `workers.dev` address was not confirmed. The quotas and the cap are constants in `src/protocol.ts`, and the upload rate is the `UPLOAD_LIMIT` entry of `ratelimits` in `wrangler.jsonc`.
 
