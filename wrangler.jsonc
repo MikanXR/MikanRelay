@@ -20,8 +20,12 @@
 	],
 	// How many TURN credentials every lobby together mints in one UTC day.
 	"vars": { "TURN_DAILY_MINT_BUDGET": 500 },
+	// The store's objects. The bucket carries a lifecycle rule that expires an
+	// object a day after it was put, for what a delete missed.
+	"r2_buckets": [{ "binding": "STORE", "bucket_name": "mikan-relay-store" }],
 	"ratelimits": [
 		{ "name": "CREATE_LIMIT", "namespace_id": "4701", "simple": { "limit": 10, "period": 60 } },
-		{ "name": "JOIN_LIMIT", "namespace_id": "4702", "simple": { "limit": 30, "period": 60 } }
+		{ "name": "JOIN_LIMIT", "namespace_id": "4702", "simple": { "limit": 30, "period": 60 } },
+		{ "name": "UPLOAD_LIMIT", "namespace_id": "4703", "simple": { "limit": 20, "period": 60 } }
 	]
 }

@@ -2,11 +2,13 @@
 // contract, and every value here is one it states.
 
 // The newest version the relay speaks, the oldest it still accepts, the
-// first that knows the TURN frames, and the first that knows held lobbies.
-export const PROTOCOL_VERSION = 3;
+// first that knows the TURN frames, the first that knows held lobbies, and
+// the first that knows the store.
+export const PROTOCOL_VERSION = 4;
 export const MIN_PROTOCOL_VERSION = 1;
 export const TURN_PROTOCOL_VERSION = 2;
 export const HOLD_PROTOCOL_VERSION = 3;
+export const STORE_PROTOCOL_VERSION = 4;
 
 export const SECRET_BYTES = 32;
 export const MIN_MEMBERS = 2;
@@ -39,6 +41,16 @@ export const TURN_MINT_FAILURE_BACKOFF_MS = 30 * 1000;
 // other figure.
 export const TURN_LOBBY_MINT_BUDGET = 64;
 export const TURN_DAILY_MINT_BUDGET = 500;
+
+// The store: how many random bytes a member's token is drawn from, how many
+// hex characters name an object, and what one object, one member, and one
+// lobby may hold.
+export const STORE_TOKEN_BYTES = 16;
+export const STORE_NAME_HEX_CHARS = 32;
+export const MAX_STORE_FILE_BYTES = 90 * 1024 * 1024;
+export const MAX_STORE_MEMBER_OBJECTS = 8;
+export const MAX_STORE_MEMBER_BYTES = 256 * 1024 * 1024;
+export const MAX_STORE_LOBBY_BYTES = 1024 * 1024 * 1024;
 
 // What the width of a count or a length field holds.
 export const MAX_TURN_SERVERS = 255;
@@ -136,6 +148,11 @@ export interface Welcome {
 	data: Map<string, string>;
 	// Whether the lobby is held. Not sent below HOLD_PROTOCOL_VERSION.
 	held: boolean;
+	// The member's token for the store, empty where the relay has none, and
+	// the most bytes one stored object may hold. Not sent below
+	// STORE_PROTOCOL_VERSION.
+	storeToken: string;
+	storeFileCap: number;
 }
 
 const encoder = new TextEncoder();
@@ -171,6 +188,10 @@ class Reader {
 
 	u16(): number {
 		return this.view.getUint16(this.take(2), true);
+	}
+
+	u32(): number {
+		return this.view.getUint32(this.take(4), true);
 	}
 
 	u64(): bigint {
@@ -227,6 +248,15 @@ class Writer {
 		const bytes = new Uint8Array(2);
 
 		new DataView(bytes.buffer).setUint16(0, value, true);
+		this.parts.push(bytes);
+
+		return this;
+	}
+
+	u32(value: number): this {
+		const bytes = new Uint8Array(4);
+
+		new DataView(bytes.buffer).setUint32(0, value, true);
 		this.parts.push(bytes);
 
 		return this;
@@ -409,6 +439,10 @@ export function encodeWelcome(welcome: Welcome): Uint8Array {
 		writer.u8(welcome.held ? WELCOME_FLAG_HELD : 0);
 	}
 
+	if (welcome.version >= STORE_PROTOCOL_VERSION) {
+		writer.str8(welcome.storeToken).u32(welcome.storeFileCap);
+	}
+
 	return writer.finish();
 }
 
@@ -502,10 +536,26 @@ export function decodeRelayFrame(frame: Uint8Array): RelayFrame {
 
 			const data = readData(reader);
 			const held = version >= HOLD_PROTOCOL_VERSION && (reader.u8() & WELCOME_FLAG_HELD) !== 0;
+			const stores = version >= STORE_PROTOCOL_VERSION;
+			const storeToken = stores ? reader.str8(MAX_STR8_BYTES) : "";
+			const storeFileCap = stores ? reader.u32() : 0;
 
 			reader.end();
 
-			return { type, version, self, lobby, owner, memberCap, dataCenter, members, data, held };
+			return {
+				type,
+				version,
+				self,
+				lobby,
+				owner,
+				memberCap,
+				dataCenter,
+				members,
+				data,
+				held,
+				storeToken,
+				storeFileCap,
+			};
 		}
 
 		case FrameType.MemberJoined: {

@@ -145,6 +145,43 @@ export async function join(code: string, name: string, version = PROTOCOL_VERSIO
 	return { member, welcome };
 }
 
+// A name for a stored object, as a member draws one.
+export function objectName(): string {
+	return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+let addresses = 0;
+
+// A request to the store. It states the body's length and comes from an
+// address of its own, so the upload limit counts it alone, unless the headers
+// given say otherwise. A null token sends no Authorization.
+export function store(
+	method: string,
+	code: string,
+	name: string,
+	token: string | null,
+	body?: Uint8Array,
+	headers: Record<string, string> = {},
+): Promise<Response> {
+	const all = new Headers(headers);
+
+	if (token !== null) {
+		all.set("Authorization", `Bearer ${token}`);
+	}
+
+	if (body && !all.has("Content-Length")) {
+		all.set("Content-Length", String(body.byteLength));
+	}
+
+	if (!all.has("CF-Connecting-IP")) {
+		all.set("CF-Connecting-IP", `test-${++addresses}`);
+	}
+
+	return exports.default.fetch(
+		new Request(`https://relay.test/lobby/${code}/store/${name}`, { method, headers: all, body }),
+	);
+}
+
 // A turn of the event loop, for a frame that must not arrive.
 export function settle(): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, 50));

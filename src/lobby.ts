@@ -21,12 +21,18 @@ import {
 	MAX_FRAME_BYTES,
 	MAX_KEYS,
 	MAX_MEMBERS,
+	MAX_STORE_FILE_BYTES,
+	MAX_STORE_LOBBY_BYTES,
+	MAX_STORE_MEMBER_BYTES,
+	MAX_STORE_MEMBER_OBJECTS,
 	MIN_MEMBERS,
 	MIN_PROTOCOL_VERSION,
 	MalformedFrame,
 	PEER_HEADER_BYTES,
 	PROTOCOL_VERSION,
 	SHED_BUFFERED_BYTES,
+	STORE_PROTOCOL_VERSION,
+	STORE_TOKEN_BYTES,
 	TURN_LOBBY_MINT_BUDGET,
 	TURN_MINT_FAILURE_BACKOFF_MS,
 	TURN_MINT_INTERVAL_MS,
@@ -46,6 +52,15 @@ import {
 	type TurnServer,
 } from "./protocol";
 import { MINT_BUDGET_NAME, utcDay } from "./budget";
+import {
+	STORE_GRANTED,
+	deleteStored,
+	emptyStorePrefix,
+	storeKey,
+	storePrefix,
+	type StoreAnswer,
+	type StoreRecord,
+} from "./store";
 import { mintTurnServers, revokeTurnCredential } from "./turn";
 
 // The TURN key, which is two secrets and no part of the Wrangler
@@ -63,9 +78,14 @@ export type RelayEnv = Env & {
 // A held lobby names its `holder`, the hash of its owner's hello secret as
 // hex. When its owner leaves, the meta stays with no `owner` and with
 // `heldUntil`, the time the code goes back to the draw.
+//
+// `epoch` names this opening of the lobby in the store. It is drawn at the
+// owner's hello, in a create and in a reopen, and a held lobby whose owner is
+// away has none.
 interface Meta {
 	code: string;
 	owner?: string;
+	epoch?: string;
 	memberCap: number;
 	dataCenter: string;
 	holder?: string;
@@ -74,7 +94,9 @@ interface Meta {
 
 // What a socket carries across hibernation. `id`, `name`, and `version` are
 // absent until its hello. `reopen` marks a socket that came for a held
-// lobby's code, which its hello has yet to prove it holds.
+// lobby's code, which its hello has yet to prove it holds. `token` is the
+// member's token for the store, absent for a member whose version knows no
+// store and on a relay that has none.
 interface Attachment {
 	accepted: number;
 	creator: boolean;
@@ -82,6 +104,7 @@ interface Attachment {
 	id?: string;
 	name?: string;
 	version?: number;
+	token?: string;
 }
 
 // What storage holds of a member's last TURN mint. `username` is the one its
@@ -105,9 +128,11 @@ const DATA_PREFIX = "data:";
 const TURN_PREFIX = "turn:";
 const MINTS_KEY = "mints";
 const REFUSED_PREFIX = "refused:";
+const STORE_PREFIX = "store:";
 const LOBBY_SCOPE = "lobby";
 const WEBSOCKET_POLICY_VIOLATION = 1008;
 const DATA_CENTER_TIMEOUT_MS = 1000;
+const EPOCH_BYTES = 8;
 
 function dataKey(scope: string, key: string): string {
 	return `${DATA_PREFIX}${scope}:${key}`;
@@ -119,6 +144,14 @@ function turnKey(member: bigint): string {
 
 function hexOf(digest: ArrayBuffer): string {
 	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function randomHex(bytes: number): string {
+	return hexOf(crypto.getRandomValues(new Uint8Array(bytes)).buffer);
+}
+
+function refusal(status: number, text: string): StoreAnswer {
+	return { status, text, key: "" };
 }
 
 export class Lobby extends DurableObject<RelayEnv> {
@@ -137,6 +170,11 @@ export class Lobby extends DurableObject<RelayEnv> {
 	// whose first refusal has been logged.
 	private mints = 0;
 	private refusedBy = new Set<string>();
+
+	// What the lobby's members have stored, by object name, and the member
+	// each store token is.
+	private stored = new Map<string, StoreRecord>();
+	private tokens = new Map<string, bigint>();
 
 	// The UTC day the relay's budget last refused this lobby. The budget is
 	// not asked again that day, so a member that keeps asking costs no
@@ -168,6 +206,8 @@ export class Lobby extends DurableObject<RelayEnv> {
 					this.refusedBy.add(key.slice(REFUSED_PREFIX.length));
 				} else if (key.startsWith(TURN_PREFIX)) {
 					grants.set(key, value as TurnGrant);
+				} else if (key.startsWith(STORE_PREFIX)) {
+					this.stored.set(key.slice(STORE_PREFIX.length), value as StoreRecord);
 				} else if (key.startsWith(DATA_PREFIX)) {
 					const rest = key.slice(DATA_PREFIX.length);
 					const split = rest.indexOf(":");
@@ -187,10 +227,15 @@ export class Lobby extends DurableObject<RelayEnv> {
 
 				if (attachment.id) {
 					this.members.set(BigInt(attachment.id), socket);
+
+					if (attachment.token) {
+						this.tokens.set(attachment.token, BigInt(attachment.id));
+					}
 				}
 			}
 
 			this.sweepGrants(grants);
+			this.sweepStored();
 		});
 	}
 
@@ -400,6 +445,7 @@ export class Lobby extends DurableObject<RelayEnv> {
 			}
 
 			delete meta.heldUntil;
+			meta.epoch = randomHex(EPOCH_BYTES);
 			meta.dataCenter = await this.readDataCenter();
 			this.ctx.storage.put(META_KEY, meta);
 		} else if (this.members.size >= meta.memberCap) {
@@ -410,10 +456,19 @@ export class Lobby extends DurableObject<RelayEnv> {
 		attachment.id = id.toString();
 		attachment.name = hello.name;
 		attachment.version = hello.version;
+
+		if (hello.version >= STORE_PROTOCOL_VERSION && this.bucket()) {
+			attachment.token = randomHex(STORE_TOKEN_BYTES);
+		}
+
 		socket.serializeAttachment(attachment);
 
 		this.broadcast(encodeMemberJoined(id, hello.name));
 		this.members.set(id, socket);
+
+		if (attachment.token) {
+			this.tokens.set(attachment.token, id);
+		}
 
 		const members: MemberRecord[] = [];
 
@@ -437,8 +492,185 @@ export class Lobby extends DurableObject<RelayEnv> {
 				members,
 				data: this.lobbyData,
 				held: meta.holder !== undefined,
+				storeToken: attachment.token ?? "",
+				storeFileCap: MAX_STORE_FILE_BYTES,
 			}),
 		);
+	}
+
+	// The bucket the store keeps its objects in, absent on a relay configured
+	// without one.
+	private bucket(): R2Bucket | undefined {
+		return this.env.STORE as R2Bucket | undefined;
+	}
+
+	// The member a store token is, where the lobby is open.
+	private storeMember(token: string): string | undefined {
+		return this.meta?.owner !== undefined ? this.tokens.get(token)?.toString() : undefined;
+	}
+
+	private storedKey(name: string): string {
+		return storeKey(this.meta?.code ?? "", this.meta?.epoch ?? "", name);
+	}
+
+	// Whether the object is the one a put was granted and still waits for.
+	private awaited(name: string, key: string): boolean {
+		return this.meta !== undefined && this.stored.get(name)?.pending === true && this.storedKey(name) === key;
+	}
+
+	// The Worker asks before it takes a put's bytes. A grant holds the name
+	// and the size against the quotas until the put is committed or released.
+	async storeReserve(token: string, name: string, size: number): Promise<StoreAnswer> {
+		const member = this.storeMember(token);
+
+		if (member === undefined) {
+			return refusal(401, "the token is no member's");
+		}
+
+		if (size > MAX_STORE_FILE_BYTES) {
+			return refusal(413, "the object passes the size limit");
+		}
+
+		if (this.stored.has(name)) {
+			return refusal(409, "the name is in use");
+		}
+
+		let memberObjects = 0;
+		let memberBytes = 0;
+		let lobbyBytes = 0;
+
+		for (const record of this.stored.values()) {
+			lobbyBytes += record.size;
+
+			if (record.uploader === member) {
+				memberObjects++;
+				memberBytes += record.size;
+			}
+		}
+
+		if (
+			memberObjects >= MAX_STORE_MEMBER_OBJECTS ||
+			memberBytes + size > MAX_STORE_MEMBER_BYTES ||
+			lobbyBytes + size > MAX_STORE_LOBBY_BYTES
+		) {
+			return refusal(507, "the store is full");
+		}
+
+		const record: StoreRecord = { uploader: member, size, pending: true };
+
+		this.ctx.storage.put(STORE_PREFIX + name, record);
+		this.stored.set(name, record);
+
+		return { status: STORE_GRANTED, text: "", key: this.storedKey(name) };
+	}
+
+	// The put's bytes are in the bucket. False where the lobby let the object
+	// go meanwhile, and the Worker then deletes what it wrote.
+	async storeCommit(name: string, key: string): Promise<boolean> {
+		if (!this.awaited(name, key)) {
+			return false;
+		}
+
+		const { uploader, size } = this.stored.get(name)!;
+		const record: StoreRecord = { uploader, size };
+
+		this.ctx.storage.put(STORE_PREFIX + name, record);
+		this.stored.set(name, record);
+
+		return true;
+	}
+
+	// The put failed, and its name and size are given back.
+	async storeRelease(name: string, key: string): Promise<void> {
+		if (this.awaited(name, key)) {
+			this.ctx.storage.delete(STORE_PREFIX + name);
+			this.stored.delete(name);
+		}
+	}
+
+	// Any member reads an object whose bytes have arrived.
+	async storeRead(token: string, name: string): Promise<StoreAnswer> {
+		if (this.storeMember(token) === undefined) {
+			return refusal(401, "the token is no member's");
+		}
+
+		const record = this.stored.get(name);
+
+		if (!record || record.pending) {
+			return refusal(404, "no such object");
+		}
+
+		return { status: STORE_GRANTED, text: "", key: this.storedKey(name) };
+	}
+
+	// An object is its uploader's alone to delete.
+	async storeDelete(token: string, name: string): Promise<StoreAnswer> {
+		const member = this.storeMember(token);
+
+		if (member === undefined) {
+			return refusal(401, "the token is no member's");
+		}
+
+		const record = this.stored.get(name);
+
+		if (!record) {
+			return refusal(404, "no such object");
+		}
+
+		if (record.uploader !== member) {
+			return refusal(403, "the object is another member's");
+		}
+
+		const key = this.storedKey(name);
+
+		this.ctx.storage.delete(STORE_PREFIX + name);
+		this.stored.delete(name);
+		await this.bucket()?.delete(key);
+
+		return { status: STORE_GRANTED, text: "", key };
+	}
+
+	// Forgets every stored object and every token, and answers the objects'
+	// keys for the bucket. Called while the meta still names the lobby the
+	// keys are under.
+	private forgetStored(): string[] {
+		const keys = [...this.stored.keys()].map((name) => this.storedKey(name));
+
+		this.stored.clear();
+		this.tokens.clear();
+
+		return keys;
+	}
+
+	// Deletes objects from the bucket without holding up the caller. A
+	// delete that fails is logged and not tried again: the bucket's own
+	// expiry removes what is left.
+	private discard(keys: string[]): void {
+		const bucket = this.bucket();
+
+		if (!bucket || keys.length === 0) {
+			return;
+		}
+
+		this.ctx.waitUntil(
+			deleteStored(bucket, keys).catch(() => console.warn("stored objects were not deleted from the bucket")),
+		);
+	}
+
+	// Deletes every object whose uploader is not in the lobby, which covers a
+	// member whose leaving was never settled here.
+	private sweepStored(): void {
+		const keys: string[] = [];
+
+		for (const [name, record] of this.stored) {
+			if (!this.members.has(BigInt(record.uploader))) {
+				keys.push(this.storedKey(name));
+				this.ctx.storage.delete(STORE_PREFIX + name);
+				this.stored.delete(name);
+			}
+		}
+
+		this.discard(keys);
 	}
 
 	// The Cloudflare location this object runs in, empty where it cannot be
@@ -753,6 +985,10 @@ export class Lobby extends DurableObject<RelayEnv> {
 
 		this.members.delete(id);
 
+		if (attachment.token) {
+			this.tokens.delete(attachment.token);
+		}
+
 		for (const key of this.memberData.get(id)?.keys() ?? []) {
 			this.ctx.storage.delete(dataKey(attachment.id, key));
 		}
@@ -761,12 +997,15 @@ export class Lobby extends DurableObject<RelayEnv> {
 		this.failedMints.delete(id);
 		this.broadcast(encodeMemberLeft(id));
 
-		// The member's own grant, now that it is not in the lobby, and any
-		// other left behind.
+		// The member's own stored objects and its own grant, now that it is
+		// not in the lobby, and any other left behind.
+		this.sweepStored();
 		this.sweepGrants(await this.ctx.storage.list<TurnGrant>({ prefix: TURN_PREFIX }));
 	}
 
 	private async closeLobby(reason: CloseReason, text: string): Promise<void> {
+		this.discard(this.forgetStored());
+
 		// Cleared first, so the sockets closed below settle nothing more.
 		this.meta = undefined;
 		this.members.clear();
@@ -802,6 +1041,7 @@ export class Lobby extends DurableObject<RelayEnv> {
 		};
 
 		this.ctx.storage.put(META_KEY, held);
+		this.discard(this.forgetStored());
 
 		for (const [key, value] of stored) {
 			if (key === META_KEY) {
@@ -865,6 +1105,18 @@ export class Lobby extends DurableObject<RelayEnv> {
 			if (heldUntil > now) {
 				next = Math.min(next, heldUntil);
 			} else if (waiting === 0) {
+				const bucket = this.bucket();
+
+				// Nothing is known to be left under the code. This catches an
+				// object a failed delete left behind.
+				if (bucket) {
+					try {
+						await emptyStorePrefix(bucket, storePrefix(this.meta!.code));
+					} catch {
+						console.warn("a freed code's stored objects were not deleted from the bucket");
+					}
+				}
+
 				this.meta = undefined;
 				await this.ctx.storage.deleteAll();
 

@@ -40,8 +40,8 @@ describe("the front door", () => {
 	it("answers health with the protocol version", async () => {
 		const response = await request("/health", false);
 
-		expect(PROTOCOL_VERSION).toBe(3);
-		expect(await response.json()).toEqual({ protocol_version: 3 });
+		expect(PROTOCOL_VERSION).toBe(4);
+		expect(await response.json()).toEqual({ protocol_version: 4 });
 	});
 
 	it("refuses what is not a websocket upgrade", async () => {

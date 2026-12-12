@@ -6,8 +6,10 @@ import {
 	FrameType,
 	HELLO_FLAG_HOLD,
 	HOLD_PROTOCOL_VERSION,
+	MAX_STORE_FILE_BYTES,
 	MAX_VALUE_BYTES,
 	MalformedFrame,
+	STORE_PROTOCOL_VERSION,
 	WELCOME_FLAG_HELD,
 	decodeDataWrite,
 	decodeHello,
@@ -117,6 +119,8 @@ describe("frames", () => {
 			],
 			data: new Map([["connect", "relay:18446744073709551615 47620"]]),
 			held: false,
+			storeToken: "",
+			storeFileCap: 0,
 		};
 
 		expect(decodeRelayFrame(encodeWelcome(welcome))).toEqual({ type: FrameType.Welcome, ...welcome });
@@ -136,6 +140,35 @@ describe("frames", () => {
 			held: true,
 		});
 		expect(() => decodeRelayFrame(later.subarray(0, later.length - 1))).toThrow(MalformedFrame);
+	});
+
+	it("round trip a welcome that carries the store", () => {
+		const welcome = {
+			version: STORE_PROTOCOL_VERSION,
+			self: 2n,
+			lobby: 1n,
+			owner: 2n,
+			memberCap: 6,
+			dataCenter: "",
+			members: [{ id: 2n, name: "owner", data: new Map<string, string>() }],
+			data: new Map<string, string>(),
+			held: true,
+			storeToken: "00112233445566778899aabbccddeeff",
+			storeFileCap: MAX_STORE_FILE_BYTES,
+		};
+		const frame = encodeWelcome(welcome);
+		const earlier = encodeWelcome({ ...welcome, version: HOLD_PROTOCOL_VERSION });
+
+		// The token and the cap follow the flags, from STORE_PROTOCOL_VERSION
+		// on. An earlier member's welcome is the same frame as before.
+		expect(frame).toHaveLength(earlier.length + 1 + welcome.storeToken.length + 4);
+		expect(new DataView(frame.buffer).getUint32(frame.length - 4, true)).toBe(MAX_STORE_FILE_BYTES);
+		expect(decodeRelayFrame(frame)).toEqual({ type: FrameType.Welcome, ...welcome });
+		expect(decodeRelayFrame(earlier)).toMatchObject({ held: true, storeToken: "", storeFileCap: 0 });
+
+		// A relay with no store sends an empty token.
+		expect(decodeRelayFrame(encodeWelcome({ ...welcome, storeToken: "" }))).toMatchObject({ storeToken: "" });
+		expect(() => decodeRelayFrame(frame.subarray(0, frame.length - 1))).toThrow(MalformedFrame);
 	});
 
 	it("round trip the small frames", () => {

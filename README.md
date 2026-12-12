@@ -4,6 +4,8 @@ The relay that carries a MikanStudio collab session between people who cannot re
 
 It is a Cloudflare Worker with one Durable Object per lobby. The object holds the lobby (its owner, its members, and their key-value data) and forwards each member's frames to the member they name. It does not read what the members say to each other.
 
+A lobby also has a store, an R2 bucket behind the Worker, where its members put large objects for each other over HTTPS. The relay does not read those either, and deletes them when their uploader or the lobby's owner leaves.
+
 ## Docs
 
 - [docs/protocol.md](docs/protocol.md): the wire contract a client is written against
@@ -15,6 +17,7 @@ It is a Cloudflare Worker with one Durable Object per lobby. The object holds th
 ```
 src/index.ts       the Worker: routes, rate limits, the code draw
 src/lobby.ts       the Lobby Durable Object
+src/store.ts       the store's routes and its bucket keys
 src/protocol.ts    the frame codec and the protocol's limits
 src/turn.ts        the TURN credential mint and revoke
 src/budget.ts      the MintBudget Durable Object, the relay's daily mint count

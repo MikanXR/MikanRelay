@@ -1,8 +1,10 @@
 // The relay's front door: it checks a request, limits how often an address
-// creates and joins, and hands the WebSocket upgrade to the lobby's object.
+// creates, joins, and uploads, hands the WebSocket upgrade to the lobby's
+// object, and answers the store's routes.
 
 import { normalizeCode, randomCode } from "./code";
 import { PROTOCOL_VERSION } from "./protocol";
+import { handleStore, isStoreName, storePath, storeReply } from "./store";
 
 export { MintBudget } from "./budget";
 export { Lobby } from "./lobby";
@@ -25,6 +27,18 @@ export default {
 
 		if (pathname === "/health") {
 			return Response.json({ protocol_version: PROTOCOL_VERSION });
+		}
+
+		const stored = storePath(pathname);
+
+		if (stored) {
+			const code = normalizeCode(stored.code);
+
+			if (!code || !isStoreName(stored.name)) {
+				return storeReply(400, "not a stored object's address");
+			}
+
+			return handleStore(request, env, code, stored.name, limitKey(request));
 		}
 
 		const match = /^\/lobby\/(?:(reopen)\/)?([^/]+)$/.exec(pathname);

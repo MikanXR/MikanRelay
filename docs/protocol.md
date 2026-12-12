@@ -4,7 +4,7 @@ This is the contract between a member and the relay. A client is written against
 
 ## Lobbies and codes
 
-A lobby is a group of members with one owner, the member that created it. It carries key-value data its owner writes and key-value data each member writes for itself. A lobby lives while its owner's connection does. A held lobby keeps its code past that, and nothing else.
+A lobby is a group of members with one owner, the member that created it. It carries key-value data its owner writes, key-value data each member writes for itself, and a store of objects its members put for each other. A lobby lives while its owner's connection does. A held lobby keeps its code past that, and nothing else.
 
 A lobby's id is a 40-bit value. Its code is that value as 8 characters of Crockford base32, most significant first, in the alphabet `0123456789ABCDEFGHJKMNPQRSTVWXYZ`. A code is read without regard to case, with `O` as `0` and `I` and `L` as `1`.
 
@@ -14,11 +14,11 @@ An owner can ask the relay to hold its lobby's code, so that it opens a lobby un
 
 - **The holder** is the secret the owner presented in that `hello`. The relay keeps its SHA-256 and nothing else of it.
 
-- **When the owner leaves**, a held lobby closes for its members as any lobby does, and its data, its members' data and its TURN credentials are gone. Its code stays the holder's for 30 days from that moment.
+- **When the owner leaves**, a held lobby closes for its members as any lobby does, and its data, its members' data, its stored objects and its TURN credentials are gone. Its code stays the holder's for 30 days from that moment.
 
 - **While the owner is away**, the code is no open lobby. A join is closed with `owner_away`, which tells a member to try again later where a `404` tells it the code is wrong. The relay never draws a held code for another lobby.
 
-- **The holder reopens the lobby** with `GET /lobby/reopen/<code>` and a `hello` under the same secret. It is the owner again, of an empty lobby under the same code, with its count of TURN mints started over, and the hold no longer runs out while it is in. A hold is renewed this way: each time the owner leaves, the 30 days start again.
+- **The holder reopens the lobby** with `GET /lobby/reopen/<code>` and a `hello` under the same secret. It is the owner again, of an empty lobby under the same code, with an empty store and its count of TURN mints started over, and the hold no longer runs out while it is in. A hold is renewed this way: each time the owner leaves, the 30 days start again.
 
 - **A hold that runs out** frees the code. A reopen after that is closed with `not_held`, and the holder creates a new lobby, which has a new code.
 
@@ -40,12 +40,14 @@ A request is refused before the upgrade with an HTTP status:
 - `426`: the request is not a WebSocket upgrade
 - `429`: too many creates or joins from this address
 
+The store's requests are no upgrades, and are described under The store.
+
 Two refusals are made after the upgrade, with a `closed` frame, so that a client can tell them from a connection that failed:
 
 - A join of a held lobby whose owner is away is accepted and closed at once with `owner_away`.
 - A reopen of a code the relay holds no lobby under, or one whose owner is in, is accepted and closed at once with `not_held`. A reopen of a held lobby is closed with `not_held` after its `hello`, when the secret is not the holder's or the version is below 3.
 
-`GET /health` answers `200` with `{"protocol_version": 3}`, the newest version the relay speaks.
+`GET /health` answers `200` with `{"protocol_version": 4}`, the newest version the relay speaks.
 
 The member's first frame is `hello`. The relay answers `welcome`, and from then on the member is in the lobby. A connection that sends no `hello` within 10 seconds is closed. A lobby cannot be joined until its owner's `hello` has landed.
 
@@ -53,11 +55,12 @@ The relay answers WebSocket protocol pings. A member sends one at least every 30
 
 ## Versions
 
-A member names its protocol version in `hello`. The relay speaks versions 1 to 3, and closes any other with `bad_version`. `welcome` carries the version the member named, and the relay holds the member to that version for the life of its connection. Members of every version share a lobby.
+A member names its protocol version in `hello`. The relay speaks versions 1 to 4, and closes any other with `bad_version`. `welcome` carries the version the member named, and the relay holds the member to that version for the life of its connection. Members of every version share a lobby.
 
 - Version 1: every frame in this document but `turn_request` and `turn_servers`. A `turn_request` from a version 1 member closes it with `malformed`, as any unknown type does.
 - Version 2: adds `turn_request`, `turn_servers`, and the `error` code `turn_unavailable`.
 - Version 3: adds held lobbies. `hello` and `welcome` each end with a byte of flags, and a member of this version can hold a lobby and reopen one. An earlier member sends and receives the two frames as before. It can join a held lobby, where it is not told the lobby is held, and it meets `owner_away` as a `closed` frame like any other.
+- Version 4: adds the store. `welcome` ends with the member's store token and the store's file cap. An earlier member receives `welcome` as before, has no token, and cannot use the store. It shares a lobby with members that do.
 
 ## Identity
 
@@ -69,7 +72,7 @@ A lobby holds an id once. A second connection presenting the same secret is clos
 
 All integers are little-endian. A frame is one type byte and then its fields in the order listed.
 
-- `u8`, `u16`, `u64`: unsigned integers of that width
+- `u8`, `u16`, `u32`, `u64`: unsigned integers of that width
 - `str8`: a `u8` byte length, then that many bytes of UTF-8
 - `str16`: a `u16` byte length, then that many bytes of UTF-8
 - `bytes`: the rest of the frame
@@ -108,7 +111,7 @@ All integers are little-endian. A frame is one type byte and then its fields in 
 
 | Type | Name | Fields |
 | --- | --- | --- |
-| `0x81` | `welcome` | `u16` protocol version, `u64` own id, `u64` lobby id, `u64` owner id, `u8` member cap, `str8` data center, member list, data list, `u8` flags (version 3) |
+| `0x81` | `welcome` | `u16` protocol version, `u64` own id, `u64` lobby id, `u64` owner id, `u8` member cap, `str8` data center, member list, data list, `u8` flags (version 3), `str8` store token, `u32` store file cap (version 4) |
 | `0x82` | `member_joined` | `u64` member, `str8` name |
 | `0x83` | `member_left` | `u64` member |
 | `0x84` | `lobby_data` | `str8` key, `str16` value |
@@ -126,6 +129,8 @@ All integers are little-endian. A frame is one type byte and then its fields in 
 - A server list is a `u8` count, then for each server its `u8` kind, its `str8` host, its `u16` port, its `str8` username, and its `str16` credential.
 
 - `welcome`: the lobby as it stands. The data center is the code of the Cloudflare location the lobby runs in, empty where the relay could not read it. The flags are one bit, `0x01`, `held`: the lobby is a held one. A client ignores a bit it does not know.
+
+	The store token is the member's own for this connection, and is empty on a relay that has no store. The store file cap is the most bytes one stored object may hold. Both are described under The store.
 
 - `member_joined`, `member_left`, `lobby_data`, `member_data`: a change since `welcome`, sent to every member but the one that caused it. The exceptions are the two data frames, which the writer receives too, as its confirmation.
 
@@ -184,6 +189,49 @@ The relay forwards frames between two members in the order it received them. A W
 
 - A member that stops reading and resumes receives what queued past the relay's view, which can be seconds old. A receiver discards an `unreliable` payload older than the last it took.
 
+## The store
+
+A lobby's members put objects in its store for each other, over HTTP requests apart from the WebSocket. It is for what is too large for a `reliable` frame's shared stream. The relay keeps an object's bytes as they were put and does not read them, so a member that wants them private encrypts them before the put.
+
+An object's address is `/lobby/<code>/store/<name>` on the relay's host, over `https` where the WebSocket is `wss` and over `http` where it is `ws`. The name is 32 lowercase hexadecimal characters, which the member that puts the object draws at random. How a member tells the others an object's name is the business of the clients.
+
+Every request but `OPTIONS` carries the header `Authorization: Bearer <token>`, with the store token from the member's `welcome`. The token is random, belongs to one member for one connection, and opens nothing once that connection ends. It is not the member's secret. A client treats it as opaque.
+
+| Request | From | Answer |
+| --- | --- | --- |
+| `PUT` | Any member | `201`, once the object is stored |
+| `GET` | Any member | `200` with the object's bytes |
+| `DELETE` | The member that put the object | `204` |
+| `OPTIONS` | Anyone, with no token | `204`, the answer to a CORS preflight |
+
+- A `PUT` states its body's length in `Content-Length`, and its body is that many bytes. It does not replace an object: a name is used once.
+
+- Every answer carries `Access-Control-Allow-Origin: *`, so a page on any origin can call the store. The token is what a request is trusted by.
+
+- An object whose `PUT` is still arriving counts toward the quotas and cannot be read.
+
+A request is refused with an HTTP status:
+
+- `400`: the code or the name is not one, the `Content-Length` is not a number, or the body is not the length it stated
+- `401`: the token is absent or is no member's in this lobby
+- `403`: a `DELETE` from a member that did not put the object
+- `404`: no such object, the relay has no store, the method is not one of the four, or the lobby let the object go while its `PUT` arrived
+- `409`: a `PUT` under a name in use
+- `411`: a `PUT` with no `Content-Length`
+- `413`: a `PUT` past the file cap
+- `429`: too many `PUT` requests from this address
+- `507`: a `PUT` past the member's or the lobby's quota
+
+The checks run in this order: the address, then the token's presence, then for a `PUT` the address's rate, the stated length, and the cap, then the token, the name, and the quotas.
+
+An object lasts no longer than its lobby:
+
+- When a member leaves, the objects it put are deleted. A member that connects again has a new token and none of its earlier objects.
+
+- When the owner leaves, every object is deleted, in a held lobby as in any other. A lobby that is reopened has an empty store, and no token or name from before reaches anything in it.
+
+- The relay's operator may also expire objects by age. A `GET` of one that expired answers `404`, and it counts toward the quotas until it is deleted or its uploader leaves.
+
 ## Limits
 
 | Limit | Value |
@@ -202,6 +250,12 @@ The relay forwards frames between two members in the order it received them. A W
 | TURN credential lifetime | 1 hour |
 | Servers in a server list | 255 |
 | A held lobby's code, after its owner leaves | 30 days |
+| A stored object | 90 MiB, the file cap `welcome` states |
+| A stored object's name | 32 hexadecimal characters |
+| Stored objects of one member | 8 |
+| Stored bytes of one member | 256 MiB |
+| Stored bytes of a lobby | 1 GiB |
+| Store `PUT` requests from an address | 20 a minute |
 | Creates and reopens from an address | 10 a minute |
 | Joins from an address | 30 a minute |
 
@@ -210,3 +264,5 @@ A frame past a size limit closes the connection with `malformed`.
 ## What the relay does not do
 
 Connections between members, their ports, their refusals, and their round trip measurements are the business of the clients, carried in `reliable` and `unreliable` payloads. The relay knows a lobby, its members, and who a payload is for.
+
+What a stored object holds, who it is meant for, and whether it is encrypted are the clients' as well. The relay knows an object's name, its size, and who put it.
